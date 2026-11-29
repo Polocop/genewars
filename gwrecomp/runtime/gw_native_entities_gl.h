@@ -36,11 +36,12 @@ static int native_gl_init(void) {
         " if(texture2D(u_ring,(r+0.5)/sz).r<0.002) discard;"
         " if(owner<0.0){"
         "   float r2=dot(uv,uv); if(r2>=1.0) discard;"
-        "   float f=1.0-smoothstep(0.04,1.0,r2);"
-        "   float grad=mix(1.0,0.62,smoothstep(-0.45,0.85,uv.x));"
-        "   gl_FragColor=vec4(0.0,0.0,0.0,(-owner)*pow(f,1.35)*grad);"
+        "   float soft=exp(-r2*2.6)*(1.0-smoothstep(0.45,1.0,r2));"
+        "   float grad=mix(1.0,0.68,smoothstep(-0.5,0.85,uv.x));"
+        "   gl_FragColor=vec4(0.0,0.0,0.0,(-owner)*soft*grad);"
         " } else {"
         "   vec4 c=texture2D(u_sprites,uv); if(c.a<=0.0) discard;"
+        "   if(c.a<0.99 && effect<0.5) c.a=0.50;"
         "   if(u_light_on>0.5 && effect<0.5){"
         "     float mx=max(c.r,max(c.g,c.b)), mn=min(c.r,min(c.g,c.b));"
         "     float emissive=smoothstep(0.80,0.96,mx)*smoothstep(0.54,0.82,mx-mn)*(1.0-smoothstep(0.28,0.44,mn));"
@@ -138,22 +139,24 @@ static float native_footprint_depth(const gw_terrain_mesh_draw *mesh,const gw_en
     const float alt_px=fmaxf(0.0f,(float)(ent->world_z_q6-ent->ground_q6*mesh->height_scale)/64.0f);
     if(alt_px>=6.0f) return center_depth-0.0030f;
     float r=0.55f;
-    if(ent->type==GW_ENTITY_PLANT) r=fminf(1.35f,fmaxf(0.68f,(float)w/34.0f));
-    else if(ent->type==GW_ENTITY_BUILDING) r=fminf(1.85f,fmaxf(0.90f,(float)w/32.0f));
+    if(ent->type==GW_ENTITY_PLANT) r=fminf(1.60f,fmaxf(0.85f,(float)w/28.0f));
+    else if(ent->type==GW_ENTITY_BUILDING) r=fminf(1.90f,fmaxf(0.95f,(float)w/30.0f));
     else if(ent->type==GW_ENTITY_EFFECT) r=1.20f;
-    else r=fminf(0.85f,fmaxf(0.55f,(float)w/36.0f));
-    static const float off[9][2]={
-        {0.0f,0.0f},{1.0f,0.0f},{0.0f,1.0f},{0.75f,0.75f},{1.0f,1.0f},
-        {-0.6f,0.6f},{0.6f,-0.6f},{-0.7f,0.0f},{0.0f,-0.7f}
+    else r=fminf(0.90f,fmaxf(0.60f,(float)w/34.0f));
+    static const float off[13][2]={
+        {0.0f,0.0f},{0.5f,0.0f},{0.0f,0.5f},{0.5f,0.5f},
+        {1.0f,0.0f},{0.0f,1.0f},{0.75f,0.75f},{1.0f,1.0f},
+        {1.0f,0.45f},{0.45f,1.0f},
+        {-0.6f,0.6f},{0.6f,-0.6f},{-0.65f,0.0f}
     };
     float zmin=center_depth;
-    for(int k=0;k<9;k++) {
+    for(int k=0;k<13;k++) {
         const float sx=rx+off[k][0]*r,sy=ry+off[k][1]*r;
         const float h=native_ground_hpx(mesh,sx,sy);
         const float z=native_depth(sx,sy,h);
         if(z<zmin) zmin=z;
     }
-    return zmin-0.0032f;
+    return zmin-(ent->type==GW_ENTITY_PLANT?0.0045f:0.0035f);
 }
 
 static void native_billboard(gw_native_vertex **out,const gw_native_draw *draw,
@@ -192,31 +195,34 @@ static int native_is_shadow_blit(const gw_atlas_probe_frame *f,const gw_native_d
 }
 
 static gw_native_vertex native_shadow_vertex(const gw_terrain_mesh_draw *mesh,
-        float x,float y,float cx,float cy,float dx,float dy,float length,float width,float opacity) {
+        float x,float y,float u,float v,float opacity) {
     const float h=native_ground_hpx(mesh,x,y);
-    const float sx=x-cx,sy=y-cy;
     return (gw_native_vertex){32.0f*(x-y)+0.5f,16.0f*(x+y)-h+0.5f,
-        native_depth(x,y,h)-0.0008f,
-        (sx*dx+sy*dy)/length,(sy*dx-sx*dy)/width,-opacity};
+        native_depth(x,y,h)-0.0038f,
+        u,v,-opacity,x,y,h*TL_ZS,0.0f};
 }
 
+/* Entity-aligned 4x4 subdivided shadow mesh conforming tightly to MapHeight
+   so even small specialist shadows hug convex ridges and slopes without ever
+   sinking underneath terrain triangles. */
 enum { GW_NATIVE_SHADOW_VERTICES=32768 };
 static void native_shadow(gw_native_vertex **out,gw_native_vertex *limit,
         const gw_terrain_mesh_draw *mesh,float cx,float cy,float dx,float dy,
         float length,float width,float opacity) {
-    const float rx=fabsf(dx)*length+fabsf(dy)*width;
-    const float ry=fabsf(dy)*length+fabsf(dx)*width;
-    const int x0=(int)floorf((cx-rx)*2.0f),y0=(int)floorf((cy-ry)*2.0f);
-    const int x1=(int)ceilf((cx+rx)*2.0f),y1=(int)ceilf((cy+ry)*2.0f);
-    for(int iy=y0;iy<y1;iy++) for(int ix=x0;ix<x1;ix++) {
-        if(limit-*out<6) return;
-        const float fx=(float)ix*0.5f,fy=(float)iy*0.5f;
-        const gw_native_vertex a=native_shadow_vertex(mesh,fx,fy,cx,cy,dx,dy,length,width,opacity);
-        const gw_native_vertex b=native_shadow_vertex(mesh,fx+0.5f,fy,cx,cy,dx,dy,length,width,opacity);
-        const gw_native_vertex c=native_shadow_vertex(mesh,fx,fy+0.5f,cx,cy,dx,dy,length,width,opacity);
-        const gw_native_vertex d=native_shadow_vertex(mesh,fx+0.5f,fy+0.5f,cx,cy,dx,dy,length,width,opacity);
-        native_quad(out,b,d,a,c);
+    enum { SUB=4 };
+    if(limit-*out<SUB*SUB*6) return;
+    gw_native_vertex g[SUB+1][SUB+1];
+    for(int j=0;j<=SUB;j++) {
+        const float v=-1.0f+2.0f*(float)j/(float)SUB;
+        for(int i=0;i<=SUB;i++) {
+            const float u=-1.0f+2.0f*(float)i/(float)SUB;
+            const float wx=cx+(u*length)*dx-(v*width)*dy;
+            const float wy=cy+(u*length)*dy+(v*width)*dx;
+            g[j][i]=native_shadow_vertex(mesh,wx,wy,u,v,opacity);
+        }
     }
+    for(int j=0;j<SUB;j++) for(int i=0;i<SUB;i++)
+        native_quad(out,g[j][i],g[j][i+1],g[j+1][i],g[j+1][i+1]);
 }
 
 static void native_bind(int unit,GLuint tex,GLint loc) {
@@ -260,7 +266,25 @@ static unsigned native_validate(const gw_interactive_visual_snapshot *v,uint8_t 
     }
     unsigned count=0,rejected=0;
     for(unsigned i=0;i<f->draw_count;i++) {
-        const int ok=accepted[i] && hits[i]>0u && hits[i]*4u>=misses[i];
+        int ok=accepted[i] && hits[i]>0u && hits[i]*3u>=misses[i];
+        /* Preserve entities (e.g. a specialist walking behind a translucent plant) whose
+           entity_coverage pixels were overwritten by another foreground 3D entity in WScreen:
+           they must stay in the 3D pass so they remain visible through the plant and keep
+           their continuous 3D shadow. */
+        if(!ok && accepted[i] && hits[i]==0u && misses[i]==0u && f->draws[i].entity.type!=GW_ENTITY_EFFECT) {
+            const gw_native_draw *di=&f->draws[i];
+            const gw_sprite_atlas_key *ki=&f->items[di->slot-1u].key;
+            for(unsigned j=0;j<f->draw_count;j++) {
+                if(j==i || !accepted[j] || !hits[j]) continue;
+                const gw_native_draw *dj=&f->draws[j];
+                const gw_sprite_atlas_key *kj=&f->items[dj->slot-1u].key;
+                if(di->x<dj->x+(int)kj->width && di->x+(int)ki->width>dj->x &&
+                   di->y<dj->y+(int)kj->height && di->y+(int)ki->height>dj->y) {
+                    ok=1;
+                    break;
+                }
+            }
+        }
         if(accepted[i] && !ok) rejected=1;
         accepted[i]=(uint8_t)ok;
         count+=accepted[i];
@@ -271,9 +295,9 @@ static unsigned native_validate(const gw_interactive_visual_snapshot *v,uint8_t 
             if(o && o<=f->draw_count && !accepted[o-1u]) owned[p]=0u;
         }
     }
-    /* Strict 1:1 2D shadow suppression: ONLY suppress 2D cast shadows (242..250) inside
-       the ground shadow box of an ACCEPTED 3D entity, plus caller k=1 (241, landing rocket/ship).
-       Entities NOT in the 3D pass (e.g. static bulbous plants) keep 100% of their WScreen pixels! */
+    /* Strict 1:1 2D shadow suppression: ONLY suppress 2D cast shadows (ref==241 rocket/ship,
+       or ref in 242..250 EXCLUDING 244/k=4 which is bulbous plant foliage) inside the ground
+       shadow box of an ACCEPTED 3D entity. Static bulbous plants keep 100% of WScreen pixels. */
     if(count) {
         int sbox[GW_NATIVE_DRAWS][4]; unsigned sbn=0;
         for(unsigned i=0;i<f->draw_count;i++) {
@@ -281,10 +305,10 @@ static unsigned native_validate(const gw_interactive_visual_snapshot *v,uint8_t 
             const gw_native_draw *d=&f->draws[i];
             if(d->entity.type==GW_ENTITY_EFFECT) continue;
             const gw_sprite_atlas_key *k=&f->items[d->slot-1u].key;
-            sbox[sbn][0]=d->x-40;
-            sbox[sbn][1]=d->y+(int)k->height-16;
-            sbox[sbn][2]=d->x+(int)k->width+40;
-            sbox[sbn][3]=d->y+(int)k->height+36;
+            sbox[sbn][0]=d->x-18;
+            sbox[sbn][1]=d->y+(int)k->height-8;
+            sbox[sbn][2]=d->x+(int)k->width+28;
+            sbox[sbn][3]=d->y+(int)k->height+22;
             sbn++;
         }
         for(size_t p=0;p<v->entity_coverage_bytes;p++) {
@@ -292,7 +316,7 @@ static unsigned native_validate(const gw_interactive_visual_snapshot *v,uint8_t 
             const unsigned ref=v->entity_coverage[p];
             if(ref==241u) {
                 owned[p]=255u;
-            } else if(ref>=242u && ref<=250u && sbn) {
+            } else if(ref>=242u && ref<=250u && ref!=244u && sbn) {
                 const int px=(int)(p%GW_CANVAS_W),py=(int)(p/GW_CANVAS_W);
                 for(unsigned b=0;b<sbn;b++) {
                     if(px>=sbox[b][0] && px<=sbox[b][2] && py>=sbox[b][1] && py<=sbox[b][3]) {
@@ -346,20 +370,20 @@ static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_ter
         const gw_sprite_atlas_key *key=&f->items[d->slot-1u].key;
         const float x=native_relative(d->entity.world_x_q8,mesh->view_col);
         const float y=native_relative(d->entity.world_y_q8,mesh->view_row);
-        float r_ao=0.35f;
-        if(d->entity.type==GW_ENTITY_PLANT) r_ao=fminf(0.80f,fmaxf(0.28f,key->width/70.0f));
-        else if(d->entity.type==GW_ENTITY_BUILDING) r_ao=fminf(1.35f,fmaxf(0.48f,key->width/54.0f));
-        else r_ao=fminf(0.42f,fmaxf(0.22f,key->width/54.0f));
+        float r_ao=0.36f;
+        if(d->entity.type==GW_ENTITY_PLANT) r_ao=fminf(0.84f,fmaxf(0.32f,key->width/66.0f));
+        else if(d->entity.type==GW_ENTITY_BUILDING) r_ao=fminf(1.38f,fmaxf(0.50f,key->width/52.0f));
+        else r_ao=fminf(0.46f,fmaxf(0.30f,key->width/46.0f));
         const float h=fmaxf(0.0f,(d->entity.world_z_q6-d->entity.ground_q6*mesh->height_scale)/64.0f);
-        const float cast=fminf(2.4f,fmaxf(0.28f,(h+key->height*0.42f)*sun_len/
+        const float cast=fminf(2.4f,fmaxf(0.32f,(h+key->height*0.44f)*sun_len/
                          (39.19f*fmaxf(0.30f,g_t3.sun[2]))));
         /* Single unified 3D shadow per entity (no overlapping AO + cast double-darkening):
            anchored at feet when grounded, shifting smoothly along sun direction and softening with altitude. */
         const float air_shift=h>=4.0f?(h*sun_len/(39.19f*fmaxf(0.30f,g_t3.sun[2])))*0.50f:0.0f;
         const float alt_soft=1.0f/(1.0f+h*0.016f);
-        const float base_op=(d->entity.type==GW_ENTITY_BUILDING)?0.44f:(d->entity.type==GW_ENTITY_PLANT?0.40f:0.38f);
-        const float sh_len=r_ao*0.85f+cast*0.52f;
-        const float sh_wid=r_ao*(0.88f+0.14f*fminf(1.0f,h/36.0f));
+        const float base_op=(d->entity.type==GW_ENTITY_BUILDING)?0.44f:(d->entity.type==GW_ENTITY_PLANT?0.40f:0.40f);
+        const float sh_len=r_ao*0.88f+cast*0.54f;
+        const float sh_wid=r_ao*(0.92f+0.14f*fminf(1.0f,h/36.0f));
         native_shadow(&end,vertices+GW_NATIVE_SHADOW_VERTICES,mesh,
                       x+dx*(cast*0.36f+air_shift),y+dy*(cast*0.36f+air_shift),
                       dx,dy,sh_len,sh_wid,base_op*alt_soft);
@@ -453,7 +477,7 @@ static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_ter
     g_bloom.VertexAttribPointer(3,4,GL_FLOAT,GL_FALSE,sizeof *vertices,(const void *)offsetof(gw_native_vertex,wx));
     g_gl_mesh.DepthMask(GL_FALSE);
     g_bloom.Enable(GL_POLYGON_OFFSET_FILL);
-    g_gl_mesh.PolygonOffset(-2.0f,-2.0f);
+    g_gl_mesh.PolygonOffset(-4.0f,-4.0f);
     g_bloom.DrawArrays(GL_TRIANGLES,0,shadows);
     g_bloom.Disable(GL_POLYGON_OFFSET_FILL);
     g_gl_mesh.DepthMask(GL_TRUE);

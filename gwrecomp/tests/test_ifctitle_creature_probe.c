@@ -12111,28 +12111,58 @@ static int curtain_ready(const gw_interactive_visual_snapshot *v) {
 static int curtain_frame(const gw_interactive_visual_snapshot *v) {
     if(!g_cli_play_mode || !g_interactive_demo_mode) return 1;
     static uint32_t prev; static int seamless; static uint64_t ts;
+    static uint64_t wait3d_t0; static int sfl_on=-1; static unsigned sfl_n;
     const uint32_t ifc=g_entry_ifc;
+    const uint64_t now=SDL_GetPerformanceCounter(),fq=SDL_GetPerformanceFrequency();
     if(ifc==0x0035FE9Au && prev!=0x0035FE9Au) {
         const int back_from_options=prev==0x00360034u && !g_curtain_load;
-        if(!back_from_options) { g_curtain_state=1; g_curtain_t0=SDL_GetPerformanceCounter(); seamless=0;
+        if(!back_from_options) { g_curtain_state=1; g_curtain_t0=now; seamless=0;
             gw_flag_trace("TRACE entry_curtain on from_ifc=%08X load=%d%c",prev,g_curtain_load,10); }
-        else { seamless=1; ts=SDL_GetPerformanceCounter(); }
+        else { seamless=1; ts=now; }
         g_curtain_load=0;
+        wait3d_t0=0; sfl_n=0;
     }
     prev=ifc;
     if(seamless) {
-        if(ifc!=0x0035FE9Au || curtain_ready(v) || SDL_GetPerformanceCounter()-ts>SDL_GetPerformanceFrequency()/2u) seamless=0;
+        if(ifc!=0x0035FE9Au || curtain_ready(v) || now-ts>fq/2u) seamless=0;
         else if(v && v->valid && v->in_mission) return 0;
     }
-    if(!g_curtain_state) return 1;
-    const uint64_t now=SDL_GetPerformanceCounter(),fq=SDL_GetPerformanceFrequency();
-    if(g_curtain_state==1) {
-        const int ready=curtain_ready(v),late=now-g_curtain_t0>3u*fq;
-        if(ready || late) { g_curtain_state=2; g_curtain_tf=now;
-            gw_flag_trace("TRACE entry_curtain open after %.0f ms (%s)%c",(double)(now-g_curtain_t0)*1000.0/(double)fq,ready?"ready":"3 s limit",10); }
+    /* Hard 2D-flash guard: when terrain_3d is enabled and the mission map is live, NEVER show
+       legacy 2D frames while the 3D terrain / lit layers are still warming up (1-2 initial ticks).
+       Present pure black (#000000) in seamless continuity with loading until the first 3D frame is ready. */
+    int force_black_3d=0;
+    const int in_mis=v && v->valid && v->in_mission;
+    const int want_3d=g_terrain_3d && !g_gl_mesh.failed && !g_t3.failed && g_ws_requested && g_ws_canvas && !g_gm.failed && !g_bloom.failed;
+    const int ready_3d=g_gm_frame && g_gm.mesh_applied && g_gm.lit_applied;
+    if(in_mis && want_3d && !ready_3d) {
+        if(!wait3d_t0) wait3d_t0=now;
+        if(now-wait3d_t0<2u*fq) force_black_3d=1;
+    } else {
+        wait3d_t0=0;
     }
-    double a=1.0;
-    if(g_curtain_state==2) { a=1.0-(double)(now-g_curtain_tf)/(0.10*(double)fq); if(a<=0.0) { g_curtain_state=0; return 1; } }
+    /* Keep the 3 s curtain timeout anchored to when the mission actually starts publishing map frames,
+       not pre-mission transitions/briefing/fly-in, so it can never expire prematurely and flash 2D. */
+    if(g_curtain_state==1 && !in_mis) g_curtain_t0=now;
+    double a=0.0;
+    if(g_curtain_state) {
+        if(g_curtain_state==1) {
+            const int ready=curtain_ready(v) && (!want_3d || ready_3d),late=now-g_curtain_t0>3u*fq;
+            if(ready || late) { g_curtain_state=2; g_curtain_tf=now;
+                gw_flag_trace("TRACE entry_curtain open after %.0f ms (%s)%c",(double)(now-g_curtain_t0)*1000.0/(double)fq,ready?"ready":"3 s limit",10); }
+        }
+        a=1.0;
+        if(g_curtain_state==2) { a=1.0-(double)(now-g_curtain_tf)/(0.10*(double)fq); if(a<=0.0) { g_curtain_state=0; a=0.0; } }
+    }
+    if(force_black_3d) a=1.0;
+    if(in_mis) {
+        if(sfl_on<0) { const char *e=getenv("GW_STARTUP_FRAME_LOG"); sfl_on=e && e[0]=='1'; }
+        if(sfl_on && sfl_n<15u) {
+            sfl_n++;
+            gw_flag_trace("TRACE startup_frame n=%u gm=%d mesh=%d lit=%d curtain_a=%.2f force_black=%d legacy_2d_shown=%d%c",
+                sfl_n,g_gm_frame,g_gm.mesh_applied,g_gm.lit_applied,a,force_black_3d,(a<0.99 && !ready_3d)?1:0,10);
+        }
+    }
+    if(a<=0.0) return 1;
     SDL_SetRenderDrawBlendMode(g_ifclevel_demo_renderer,a>=1.0?SDL_BLENDMODE_NONE:SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(g_ifclevel_demo_renderer,0,0,0,(Uint8)(a*255.0+0.5));
     SDL_RenderFillRect(g_ifclevel_demo_renderer,NULL);
@@ -21430,7 +21460,7 @@ static void write_probe_observer(uint32_t va,recomp_segment_id seg,uint16_t sel,
                     uint32_t cnt=width?width:1u;
                     if(cnt>g_entity_coverage_state.bytes-off) cnt=g_entity_coverage_state.bytes-off;
                     for(uint32_t i=0;i<cnt;i++)
-                        if(!g_entity_coverage_state.pixels[off+i])
+                        if(k==4 || !g_entity_coverage_state.pixels[off+i])
                             g_entity_coverage_state.pixels[off+i]=(uint8_t)(240u+(unsigned)k);
                 }
             }
