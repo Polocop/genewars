@@ -8,7 +8,7 @@ typedef struct gw_native_vertex {
 
 static struct {
     GLuint shader,mask_buf[2],mask,layers[3];
-    GLint sprites,ownership,ring,offset,light_on,sun,sunc,sky,plpos,plcol,plcount,reflect;
+    GLint sprites,ownership,ring,offset,explore,view,sea_px,use_explore,light_on,sun,sunc,sky,plpos,plcol,plcount,reflect,vs_sea_px;
     int failed,valid[3],mask_slot;
 } g_native_gl;
 
@@ -18,27 +18,34 @@ static int native_gl_init(void) {
     static const char *vs=
         "#version 120\n"
         "attribute vec3 a_pos; attribute vec2 a_uv; attribute float a_suv; attribute vec4 a_world;\n"
-        "uniform float u_reflect;\n"
+        "uniform float u_reflect,u_vs_sea_px;\n"
         "varying vec2 uv,canvas; varying float owner,effect; varying vec3 world;\n"
         "void main(){ vec3 p=a_pos; canvas=p.xy; world=a_world.xyz; effect=a_world.w;\n"
-        "  if(u_reflect>0.5){ float h=world.z*39.19-22.0; p.y+=2.0*h; p.x=(p.x-128.0)*1.125; p.z+=0.0005*h; }\n"
+        "  if(u_reflect>0.5){ float h=world.z*39.19-u_vs_sea_px; p.y+=2.0*h; p.x=(p.x-128.0)*1.125; p.z+=0.0005*h; }\n"
         "  gl_Position=vec4(p.xy*2.0/vec2(1152.0,640.0)-1.0,p.z,1.0); uv=a_uv; owner=a_suv; }\n";
     static const char *fs=
         "#version 120\n"
-        "uniform sampler2D u_sprites,u_ownership,u_ring; uniform vec2 u_offset;\n"
-        "uniform float u_light_on,u_reflect; uniform vec3 u_sun,u_sunc,u_sky;"
+        "uniform sampler2D u_sprites,u_ownership,u_ring,u_explore; uniform vec2 u_offset,u_view;\n"
+        "uniform float u_light_on,u_reflect,u_use_explore,u_sea_px; uniform vec3 u_sun,u_sunc,u_sky;"
         "uniform vec4 u_plpos[16],u_plcol[16]; uniform int u_plcount;\n"
         "varying vec2 uv,canvas; varying float owner,effect; varying vec3 world;\n"
         "void main(){ vec2 p=floor(u_reflect>0.5?canvas:gl_FragCoord.xy), sz=vec2(1152.0,640.0);"
-        " if(u_reflect>0.5 && world.z<22.0/39.19) discard;"
+        " if(u_reflect>0.5 && world.z*39.19<u_sea_px) discard;"
         " if(p.x<128.0) discard;"
-        " vec2 r=vec2(128.0+mod(p.x-256.0+u_offset.x,1024.0),mod(p.y+u_offset.y,640.0));"
-        " if(texture2D(u_ring,(r+0.5)/sz).r<0.002) discard;"
+        " float ex=1.0;"
+        " if(u_use_explore>0.5){"
+        "   ex=texture2D(u_explore,(world.xy+u_view+0.5)/128.0).r;"
+        "   if(ex<0.12) discard;"
+        " } else {"
+        "   vec2 r=vec2(128.0+mod(p.x-256.0+u_offset.x,1024.0),mod(p.y+u_offset.y,640.0));"
+        "   if(texture2D(u_ring,(r+0.5)/sz).r<0.002) discard;"
+        " }"
         " if(owner<0.0){"
         "   float r2=dot(uv,uv); if(r2>=1.0) discard;"
-        "   float soft=exp(-r2*2.6)*(1.0-smoothstep(0.45,1.0,r2));"
-        "   float grad=mix(1.0,0.68,smoothstep(-0.5,0.85,uv.x));"
-        "   gl_FragColor=vec4(0.0,0.0,0.0,(-owner)*soft*grad);"
+        "   float soft=(1.0-smoothstep(0.18,1.0,r2))*exp(-r2*0.65);"
+        "   float grad=mix(1.0,0.78,smoothstep(-0.4,0.9,uv.x));"
+        "   float fog_fade=(u_use_explore>0.5)?smoothstep(0.12,0.45,ex):1.0;"
+        "   gl_FragColor=vec4(0.0,0.0,0.0,clamp((-owner)*soft*grad*fog_fade,0.0,0.78));"
         " } else {"
         "   vec4 c=texture2D(u_sprites,uv); if(c.a<=0.0) discard;"
         "   if(c.a<0.99 && effect<0.5) c.a=0.50;"
@@ -63,6 +70,11 @@ static int native_gl_init(void) {
     g_native_gl.ownership=g_bloom.GetUniformLocation(g_native_gl.shader,"u_ownership");
     g_native_gl.ring=g_bloom.GetUniformLocation(g_native_gl.shader,"u_ring");
     g_native_gl.offset=g_bloom.GetUniformLocation(g_native_gl.shader,"u_offset");
+    g_native_gl.explore=g_bloom.GetUniformLocation(g_native_gl.shader,"u_explore");
+    g_native_gl.view=g_bloom.GetUniformLocation(g_native_gl.shader,"u_view");
+    g_native_gl.sea_px=g_bloom.GetUniformLocation(g_native_gl.shader,"u_sea_px");
+    g_native_gl.vs_sea_px=g_bloom.GetUniformLocation(g_native_gl.shader,"u_vs_sea_px");
+    g_native_gl.use_explore=g_bloom.GetUniformLocation(g_native_gl.shader,"u_use_explore");
     g_native_gl.light_on=g_bloom.GetUniformLocation(g_native_gl.shader,"u_light_on");
     g_native_gl.sun=g_bloom.GetUniformLocation(g_native_gl.shader,"u_sun");
     g_native_gl.sunc=g_bloom.GetUniformLocation(g_native_gl.shader,"u_sunc");
@@ -330,25 +342,37 @@ static unsigned native_validate(const gw_interactive_visual_snapshot *v,uint8_t 
     return count;
 }
 
-static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_terrain_mesh_draw *mesh) {
+static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_terrain_mesh_draw *mesh,int v4_native) {
     g_native_gl.valid[1]=0;
-    if(!v || !v->atlas_active || v->entity_coverage_bytes!=GW_CANVAS_W*GW_CANVAS_H ||
+    if(!v || !v->atlas_active || (!v4_native && v->entity_coverage_bytes!=GW_CANVAS_W*GW_CANVAS_H) ||
        !v->atlas_probe.draw_count || !g_atlas_probe_gl.texture) return 0;
     static uint8_t ownership[GW_CANVAS_W*GW_CANVAS_H];
     const gw_atlas_probe_frame *f=&v->atlas_probe;
     uint8_t accepted[GW_NATIVE_DRAWS]={0};
-    const unsigned ready=native_validate(v,ownership,accepted);
+    unsigned ready=0;
+    if(v4_native) {
+        for(unsigned i=0;i<f->draw_count && i<GW_NATIVE_DRAWS;i++) {
+            const unsigned s=f->draws[i].slot;
+            const int ok=(!f->draws[i].extra && s>=1u && s<=f->count && g_native_uploaded[s-1u]);
+            accepted[i]=(uint8_t)ok;
+            ready+=(unsigned)ok;
+        }
+    } else {
+        ready=native_validate(v,ownership,accepted);
+    }
     static unsigned reports;
     if(reports++<12u)
-        gw_flag_trace("TRACE native entities turn=%u stride=%u verified=%u/%u%c",
-                      f->turn,GW_CANVAS_W,ready,f->draw_count,10);
+        gw_flag_trace("TRACE native entities turn=%u stride=%u verified=%u/%u v4=%d%c",
+                      f->turn,GW_CANVAS_W,ready,f->draw_count,v4_native,10);
     if(!ready || !native_gl_init()) return 0;
-    g_native_gl.mask_slot^=1;
-    g_native_gl.mask=g_native_gl.mask_buf[g_native_gl.mask_slot];
-    g_bloom.ActiveTexture(GL_TEXTURE0);
-    g_bloom.BindTexture(GL_TEXTURE_2D,g_native_gl.mask);
-    g_bloom.PixelStorei(GL_UNPACK_ROW_LENGTH,0);
-    g_bloom.TexSubImage2D(GL_TEXTURE_2D,0,0,0,1152,640,GL_RED,GL_UNSIGNED_BYTE,ownership);
+    if(!v4_native) {
+        g_native_gl.mask_slot^=1;
+        g_native_gl.mask=g_native_gl.mask_buf[g_native_gl.mask_slot];
+        g_bloom.ActiveTexture(GL_TEXTURE0);
+        g_bloom.BindTexture(GL_TEXTURE_2D,g_native_gl.mask);
+        g_bloom.PixelStorei(GL_UNPACK_ROW_LENGTH,0);
+        g_bloom.TexSubImage2D(GL_TEXTURE_2D,0,0,0,1152,640,GL_RED,GL_UNSIGNED_BYTE,ownership);
+    }
 
     static gw_native_vertex vertices[GW_NATIVE_SHADOW_VERTICES+6u*GW_NATIVE_DRAWS];
     gw_native_vertex *end=vertices;
@@ -381,7 +405,7 @@ static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_ter
            anchored at feet when grounded, shifting smoothly along sun direction and softening with altitude. */
         const float air_shift=h>=4.0f?(h*sun_len/(39.19f*fmaxf(0.30f,g_t3.sun[2])))*0.50f:0.0f;
         const float alt_soft=1.0f/(1.0f+h*0.016f);
-        const float base_op=(d->entity.type==GW_ENTITY_BUILDING)?0.44f:(d->entity.type==GW_ENTITY_PLANT?0.40f:0.40f);
+        const float base_op=(d->entity.type==GW_ENTITY_BUILDING)?0.58f:(d->entity.type==GW_ENTITY_PLANT?0.52f:0.56f);
         const float sh_len=r_ao*0.88f+cast*0.54f;
         const float sh_wid=r_ao*(0.92f+0.14f*fminf(1.0f,h/36.0f));
         native_shadow(&end,vertices+GW_NATIVE_SHADOW_VERTICES,mesh,
@@ -401,40 +425,35 @@ static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_ter
         const float rx_s=fminf(2.2f,fmaxf(0.55f,(float)v->ev_ship_w/58.0f));
         const float ry_s=fminf(1.8f,fmaxf(0.45f,(float)v->ev_ship_h/38.0f));
         native_shadow(&end,vertices+GW_NATIVE_SHADOW_VERTICES,mesh,
-                      sx_w,sy_w,dx,dy,rx_s,ry_s,0.38f);
+                      sx_w,sy_w,dx,dy,rx_s,ry_s,0.52f);
     }
     }
     const GLsizei shadows=(GLsizei)(end-vertices);
-    float depth[GW_NATIVE_DRAWS];
-    unsigned translucent[GW_NATIVE_DRAWS],nt=0;
+    float ter_depth[GW_NATIVE_DRAWS],sort_depth[GW_NATIVE_DRAWS],ent_rx[GW_NATIVE_DRAWS],ent_ry[GW_NATIVE_DRAWS];
+    unsigned order[GW_NATIVE_DRAWS],norder=0;
     for(unsigned i=0;i<f->draw_count;i++) {
         if(!accepted[i]) continue;
         const gw_native_draw *d=&f->draws[i];
         const unsigned slot=d->slot-1u;
+        if(native_is_shadow_blit(f,d)) continue;
         const float rx=native_relative(d->entity.world_x_q8,mesh->view_col);
         const float ry=native_relative(d->entity.world_y_q8,mesh->view_row);
         const float cdepth=native_depth(rx,ry,d->entity.world_z_q6/64.0f);
-        depth[i]=native_footprint_depth(mesh,&d->entity,g_native_rects[slot].w,rx,ry,cdepth);
-        if(f->items[slot].key.blend==GW_SPRITE_BLIT_DESTINATION) {
-            if(native_is_shadow_blit(f,d)) continue;
-            unsigned j=nt++;
-            while(j && depth[translucent[j-1u]]<depth[i]) {
-                translucent[j]=translucent[j-1u];
-                j--;
-            }
-            translucent[j]=i;
-        } else {
-            native_billboard(&end,d,g_native_rects[slot],i+1u,depth[i],rx,ry);
+        ent_rx[i]=rx; ent_ry[i]=ry;
+        sort_depth[i]=cdepth;
+        ter_depth[i]=native_footprint_depth(mesh,&d->entity,g_native_rects[slot].w,rx,ry,cdepth);
+        unsigned j=norder++;
+        while(j && sort_depth[order[j-1u]]<sort_depth[i]) {
+            order[j]=order[j-1u];
+            j--;
         }
+        order[j]=i;
     }
-    const GLsizei opaque=(GLsizei)(end-vertices);
-    for(unsigned j=0;j<nt;j++) {
-        const unsigned i=translucent[j];
+    for(unsigned j=0;j<norder;j++) {
+        const unsigned i=order[j];
         const gw_native_draw *d=&f->draws[i];
         const unsigned slot=d->slot-1u;
-        const float rx=native_relative(d->entity.world_x_q8,mesh->view_col);
-        const float ry=native_relative(d->entity.world_y_q8,mesh->view_row);
-        native_billboard(&end,d,g_native_rects[slot],i+1u,depth[i],rx,ry);
+        native_billboard(&end,d,g_native_rects[slot],i+1u,ter_depth[i],ent_rx[i],ent_ry[i]);
     }
 
     g_bloom.BindFramebuffer(GL_FRAMEBUFFER,g_gl_mesh.fbo);
@@ -445,12 +464,18 @@ static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_ter
     g_bloom.ClearColor(0.0f,0.0f,0.0f,1.0f); g_bloom.Clear(GL_COLOR_BUFFER_BIT);
     g_bloom.Enable(GL_DEPTH_TEST);
     g_gl_mesh.DepthFunc(GL_LEQUAL);
-    g_gl_mesh.DepthMask(GL_TRUE);
+    g_gl_mesh.DepthMask(GL_FALSE);
     g_bloom.Enable(GL_BLEND);
     /* Store premultiplied colour and remaining background in alpha. */
     g_bloom.BlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE_MINUS_SRC_ALPHA);
     g_bloom.UseProgram(g_native_gl.shader);
+    const float sea_px=1.5f*(float)(mesh->height_scale>0?mesh->height_scale:2);
+    const int use_ex=v4_native && g_t3.ready && g_t3.explore_tex;
     g_bloom.Uniform1f(g_native_gl.reflect,0.0f);
+    g_bloom.Uniform1f(g_native_gl.sea_px,sea_px);
+    g_bloom.Uniform1f(g_native_gl.vs_sea_px,sea_px);
+    g_bloom.Uniform1f(g_native_gl.use_explore,use_ex?1.0f:0.0f);
+    g_bloom.Uniform2f(g_native_gl.view,(float)(mesh->view_col&127),(float)(mesh->view_row&127));
     g_bloom.Uniform1f(g_native_gl.light_on,g_t3.ready && g_ini_terrain_3d_entity_lighting?1.0f:0.0f);
     int lights=0;
     if(g_t3.ready) {
@@ -465,8 +490,9 @@ static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_ter
     }
     g_bloom.Uniform1i(g_native_gl.plcount,lights);
     native_bind(0,g_atlas_probe_gl.texture,g_native_gl.sprites);
-    native_bind(1,g_native_gl.mask,g_native_gl.ownership);
-    native_bind(2,g_gm.t_ring,g_native_gl.ring);
+    native_bind(1,use_ex?0u:g_native_gl.mask,g_native_gl.ownership);
+    native_bind(2,use_ex?0u:g_gm.t_ring,g_native_gl.ring);
+    native_bind(3,use_ex?g_t3.explore_tex:0u,g_native_gl.explore);
     g_bloom.Uniform2f(g_native_gl.offset,(float)g_gm.ring_x,(float)g_gm.ring_y);
     g_bloom.BindBuffer(GL_ARRAY_BUFFER,g_bloom.vbo);
     g_bloom.BufferData(GL_ARRAY_BUFFER,(size_t)(end-vertices)*sizeof *vertices,vertices,GL_STREAM_DRAW);
@@ -480,24 +506,19 @@ static int native_gl_render(const gw_interactive_visual_snapshot *v,const gw_ter
     g_gl_mesh.PolygonOffset(-4.0f,-4.0f);
     g_bloom.DrawArrays(GL_TRIANGLES,0,shadows);
     g_bloom.Disable(GL_POLYGON_OFFSET_FILL);
-    g_gl_mesh.DepthMask(GL_TRUE);
-    g_bloom.DrawArrays(GL_TRIANGLES,shadows,opaque-shadows);
-    g_gl_mesh.DepthMask(GL_FALSE);
-    g_bloom.DrawArrays(GL_TRIANGLES,opaque,(GLsizei)(end-vertices)-opaque);
+    g_bloom.DrawArrays(GL_TRIANGLES,shadows,(GLsizei)(end-vertices)-shadows);
     if(g_t3.reflected[1]) {
         g_bloom.BindFramebuffer(GL_FRAMEBUFFER,g_t3.reflect_fbo);
         g_bloom.Viewport(0,0,TL_REFLECT_W,TL_REFLECT_H);
         g_bloom.Uniform1f(g_native_gl.reflect,1.0f);
-        g_gl_mesh.DepthMask(GL_TRUE);
-        g_bloom.DrawArrays(GL_TRIANGLES,shadows,opaque-shadows);
-        g_gl_mesh.DepthMask(GL_FALSE);
-        g_bloom.DrawArrays(GL_TRIANGLES,opaque,(GLsizei)(end-vertices)-opaque);
+        g_bloom.DrawArrays(GL_TRIANGLES,shadows,(GLsizei)(end-vertices)-shadows);
         g_bloom.BindFramebuffer(GL_FRAMEBUFFER,g_gl_mesh.fbo);
     }
     g_bloom.DisableVertexAttribArray(3);
     g_bloom.VertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,6*sizeof(float),(const void *)0);
     g_bloom.VertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,6*sizeof(float),(const void *)(2*sizeof(float)));
     g_bloom.VertexAttribPointer(2,2,GL_FLOAT,GL_FALSE,6*sizeof(float),(const void *)(4*sizeof(float)));
+    g_gl_mesh.DepthMask(GL_TRUE);
     g_gl_mesh.PopAttrib();
     g_bloom.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,g_gl_mesh.color,0);
     g_bloom.ActiveTexture(GL_TEXTURE0);

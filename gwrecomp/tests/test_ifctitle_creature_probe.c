@@ -9551,7 +9551,7 @@ static void dp_rows(int y0,int y1,int *cand,int *count) {
                 }
                 continue;
             }
-            if(shadows && v->spr_valid && v->spr_mask[(size_t)y*pitch+x]>=2u && dp_is_shadow_of(v->shade_t,c,g) && lum[c]<lum[g] && g_fx_kind[g]!=FX_WATER &&
+            if(shadows && v->spr_valid && (v->spr_mask[(size_t)y*pitch+x]&0x0Fu)>=2u && dp_is_shadow_of(v->shade_t,c,g) && lum[c]<lum[g] && g_fx_kind[g]!=FX_WATER &&
                y>0 && y<rows-1 && x>176 && x<pitch-1) { const int i=y*pitch+x; g_dp_mask[i]=1; cand[nc++]=i; }
         }
     }
@@ -10090,17 +10090,20 @@ static int bloom_ensure_init(int logical_w) {
             "  vec3 meta=texture2D(u_lut,vec2(idx_u,0.75)).rgb;\n"
             "  float w=is_gnd!=0?meta.g:meta.r;\n"
             "  vec3 seed=vec3(0.0);\n"
-            "  if(u_ext_scene>0.5 && is_gnd!=0 && rg.r>0.0){\n"
+            "  if(u_ext_scene>0.5 && is_gnd!=0 && (u_ext_native>0.5 || rg.r>0.0)){\n"
             "    vec4 surface=texture2D(u_ext_lit,uv);\n"
-            "    float peak=max(surface.r,max(surface.g,surface.b));\n"
-            "    float low=min(surface.r,min(surface.g,surface.b));\n"
-            "    seed=surface.rgb*smoothstep(0.85,1.0,peak)*smoothstep(0.42,0.72,peak-low)*(1.0-smoothstep(0.30,0.48,low));\n"
-            "    if(u_ext_native>0.5){\n"
-            "      vec4 entity=texture2D(u_ext_entities,vec2((128.0+uv.x*1024.0)/1152.0,uv.y));\n"
-            "      vec3 e=entity.rgb/max(0.01,1.0-entity.a);\n"
-            "      float hi=max(e.r,max(e.g,e.b)), lo=min(e.r,min(e.g,e.b));\n"
-            "      float sat_gate=smoothstep(0.84,0.96,hi)*smoothstep(0.56,0.82,hi-lo)*(1.0-smoothstep(0.28,0.40,lo));\n"
-            "      seed=seed*entity.a+entity.rgb*sat_gate;\n"
+            "    if(surface.a>0.05 || u_ext_native<0.5){\n"
+            "      float peak=max(surface.r,max(surface.g,surface.b));\n"
+            "      float low=min(surface.r,min(surface.g,surface.b));\n"
+            "      seed=surface.rgb*smoothstep(0.85,1.0,peak)*smoothstep(0.42,0.72,peak-low)*(1.0-smoothstep(0.30,0.48,low));\n"
+            "      if(u_ext_native>0.5){\n"
+            "        vec4 entity=texture2D(u_ext_entities,vec2((128.0+uv.x*1024.0)/1152.0,uv.y));\n"
+            "        vec3 e=entity.rgb/max(0.01,1.0-entity.a);\n"
+            "        float hi=max(e.r,max(e.g,e.b)), lo=min(e.r,min(e.g,e.b));\n"
+            "        float sat_gate=smoothstep(0.84,0.96,hi)*smoothstep(0.56,0.82,hi-lo)*(1.0-smoothstep(0.28,0.40,lo));\n"
+            "        seed=seed*entity.a+entity.rgb*sat_gate;\n"
+            "        return seed;\n"
+            "      }\n"
             "    }\n"
             "  }\n"
             "  if(w<=0.001) return seed;\n"
@@ -10475,14 +10478,14 @@ static void bu_canvas_rows(void *cp,int y0,int y1) {
 #define GL_RG8 0x822B
 #endif
 static struct {
-    int ready,failed,have,pending,shadows,th,msk_zero,mesh_enabled,mesh_applied,lit_applied;
+    int ready,failed,have,pending,shadows,th,msk_zero,mesh_enabled,mesh_applied,lit_applied,v4_native;
     const gw_terrain_mesh_draw *mesh;
     GLuint t_idx,t_ring,t_hgt,t_msk,t_shade,t_kind,tmp1,tmp2,fbo,map_fbo,map_tex;
     GLuint t_idx_buf[2],t_ring_buf[2],t_hgt_buf[2],t_msk_buf[2];
     int up_slot;
     GLuint aux[3];
     int native_selected;
-    GLint pk_owned,pk_native,cd_owned,cd_native,mp_entity,mp_native,mp_reflect,mp_reflect_on;
+    GLint pk_owned,pk_native,pk_v4,cd_owned,cd_native,mp_entity,mp_native,mp_v4,mp_reflect,mp_reflect_on;
     int map_w,map_h,ring_x,ring_y,kind_ok,shade_ok;
     GLuint p_pack,p_cand,p_blurh,p_blurv,p_map,p_hud;
     GLint hu_idx,hu_lut;
@@ -10496,9 +10499,10 @@ static struct {
 
 static int g_layers_aux;        /* bloom_draw_map_layers also binds each canvas layer's aux texture on unit 5 */
 static int gm_frame_ok(const gw_interactive_visual_snapshot *v) {
-    return g_gm.ready && !g_gm.failed && g_gm.have && v && v->valid && v->in_mission && v->canvas_valid && v->fx_ring_valid &&
-           (int)v->fx_ring_w==(int)GW_CANVAS_W && v->fx_ring_h==GW_CANVAS_H && v->ring_left==128 && g_cli_play_mode &&
-           !g_terrain_modern_backend && g_tex_scale==1 && !g_bloom.failed;
+    return g_gm.ready && !g_gm.failed && g_gm.have && v && v->valid && v->in_mission && v->canvas_valid &&
+           ((v->fx_ring_valid && (int)v->fx_ring_w==(int)GW_CANVAS_W && v->fx_ring_h==GW_CANVAS_H && v->ring_left==128) ||
+            (g_terrain_3d && v->terrain_mesh.count)) &&
+           g_cli_play_mode && !g_terrain_modern_backend && g_tex_scale==1 && !g_bloom.failed;
 }
 static GLuint gm_tex(int w,int h,GLenum ifmt,GLenum fmt) {
     GLuint t=0; g_bloom.GenTextures(1,&t); g_bloom.BindTexture(GL_TEXTURE_2D,t);
@@ -10597,9 +10601,19 @@ static int gm_init(void) {
     /* packing: one texel per canvas pixel at canvas x = 128 + texel x (the layer texture's own layout) */
     static const char *fs_pack= GM_GLSL_COMMON
         "uniform sampler2D u_idx; uniform sampler2D u_ring; uniform sampler2D u_hgt; uniform sampler2D u_kind;\n"
-        "uniform vec2 u_off; uniform float u_th; uniform sampler2D u_mesh, u_mask, u_plut, u_owned; uniform float u_mesh_on, u_lit_on, u_native;\n"
+        "uniform vec2 u_off; uniform float u_th; uniform sampler2D u_mesh, u_mask, u_plut, u_owned; uniform float u_mesh_on, u_lit_on, u_native, u_v4_native;\n"
         "void main(){\n"
         "  vec2 S=vec2(1152.0,640.0); vec2 tp=floor(gl_FragCoord.xy); float cx=tp.x+128.0, y=tp.y;\n"
+        "  if(u_v4_native>0.5){\n"
+        "    float msk=rd(u_mask,vec2(cx,y),S);\n"
+        "    float wl=floor(msk/16.0);\n"
+        "    float gnd=(wl<0.5)?1.0:0.0;\n"
+        "    float dk=(wl>2.5)?1.0:0.0;\n"
+        "    float c=(gnd>0.5 || dk>0.5)?0.0:rd(u_idx,vec2(cx,y),S);\n"
+        "    float G=1.0+2.0*gnd+4.0*gnd+8.0*dk;\n"
+        "    gl_FragColor=vec4(c,G,0.0,0.0)/255.0;\n"
+        "    return;\n"
+        "  }\n"
         "  float c=rd(u_idx,vec2(cx,y),S);\n"
         "  float rx=mod((cx-128.0)+(u_off.x-128.0),1024.0), ry=mod(y+u_off.y,640.0);\n"
         "  float g=rd(u_ring,vec2(128.0+rx,ry),S); float gnd=(c==g)?1.0:0.0;\n"
@@ -10618,7 +10632,7 @@ static int gm_init(void) {
            keeps its palette colour (help text, dialog letters, the pointer) - the help boxes and text are drawn into
            the ring too, so c == g alone does not make them terrain. Translucent darkening boxes (a proportionally
            darker remap of the terrain) get bit 3: the map pass darkens the 3D terrain under them */
-        "  float msk=rd(u_mask,vec2(cx,y),S);\n"
+        "  float msk=mod(rd(u_mask,vec2(cx,y),S),16.0);\n"
         "  vec2 m=texture2D(u_mesh,(vec2(cx,y)+0.5)/S).rg; float mi=floor(m.r*255.0+0.5);\n"
         "  float mL=floor(texture2D(u_mesh,(vec2(cx-1.0,y)+0.5)/S).r*255.0+0.5), mR=floor(texture2D(u_mesh,(vec2(cx+1.0,y)+0.5)/S).r*255.0+0.5);\n"
         "  float mU=floor(texture2D(u_mesh,(vec2(cx,y-1.0)+0.5)/S).r*255.0+0.5), mD=floor(texture2D(u_mesh,(vec2(cx,y+1.0)+0.5)/S).r*255.0+0.5);\n"
@@ -10647,7 +10661,7 @@ static int gm_init(void) {
         "  float c=rd(u_idx,vec2(cx,y),S);\n"
         "  float rx=mod((cx-128.0)+(u_off.x-128.0),1024.0), ry=mod(y+u_off.y,640.0);\n"
         "  float g=rd(u_ring,vec2(128.0+rx,ry),S);\n"
-        "  float m=rd(u_msk,vec2(cx,y),S);\n"
+        "  float m=mod(rd(u_msk,vec2(cx,y),S),16.0);\n"
         "  float s1=k256(u_shade,g), s2=k256(u_shade,s1), s3=k256(u_shade,s2);\n"
         "  bool ok=m>=2.0 && c!=g && (c==s1 || c==s2 || c==s3) && lum(c)<lum(g) && k256(u_kind,g)!=1.0 &&\n"
         "          y>0.5 && y<638.5 && cx>128.5 && cx<1150.5;\n"
@@ -10685,7 +10699,7 @@ static int gm_init(void) {
         "#version 120\n"
         "uniform sampler2D u_pk; uniform sampler2D u_aux; uniform sampler2D u_lut; uniform sampler2D u_lit; uniform sampler2D u_kind;\n"
         "uniform vec3 u_view; uniform vec2 u_lsz; uniform float u_time; uniform vec3 u_sun,u_sunc,u_sky;\n"
-        "uniform sampler2D u_entity,u_reflect; uniform float u_native,u_reflect_on;\n"
+        "uniform sampler2D u_entity,u_reflect; uniform float u_native,u_reflect_on,u_v4_native;\n"
         "varying vec2 v_uv;\n"
         "vec3 lut(float k){ return texture2D(u_lut,vec2((k+0.5)/256.0,0.25)).rgb; }\n"
         "float hh(vec2 q){ vec3 p3=fract(vec3(q.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }\n"
@@ -10696,10 +10710,73 @@ static int gm_init(void) {
         "float landat(vec2 o){ vec4 p=texture2D(u_pk,v_uv+o*vec2(1.0/1024.0,1.0/640.0)); float G=floor(p.g*255.0+0.5);\n"
         "  float k=floor(texture2D(u_kind,vec2((floor(p.r*255.0+0.5)+0.5)/256.0,0.5)).r*255.0+0.5);\n"
         "  return (mod(floor(G/2.0),2.0)>0.5 && k!=1.0 && p.r>0.0)?1.0:0.0; }\n"
+        "float landat_v4(vec2 o){ return (texture2D(u_lit,v_uv+o*vec2(1.0/1024.0,1.0/640.0)).a>0.875)?1.0:0.0; }\n"
         "void main(){\n"
-        "  vec4 p=texture2D(u_pk,v_uv); vec4 a=texture2D(u_aux,v_uv);\n"
+        "  vec4 p=texture2D(u_pk,v_uv);\n"
         "  float G=floor(p.g*255.0+0.5);\n"
         "  float c=floor(p.r*255.0+0.5), gnd=mod(floor(G/2.0),2.0), lt=mod(floor(G/4.0),2.0)*step(0.5,u_view.z), dk=mod(floor(G/8.0),2.0);\n"
+        "  if(u_v4_native>0.5){\n"
+        "    vec3 col=vec3(0.0);\n"
+        "    if(u_view.z>0.5){\n"
+        "      vec2 uvl=max(v_uv,vec2(0.75/1024.0,0.75/640.0));\n"
+        "      vec2 px=uvl*u_lsz; vec2 fl=floor(px-0.5); vec2 fr=px-0.5-fl; vec2 fw=max(fwidth(px),vec2(1e-4));\n"
+        "      vec2 sb=(fl+0.5+clamp((fr-0.5)/fw+0.5,0.0,1.0))/u_lsz;\n"
+        "      vec4 Ln=texture2D(u_lit,(floor(px)+0.5)/u_lsz), L=texture2D(u_lit,sb);\n"
+        "      if(abs(L.a-Ln.a)>0.15) L=Ln;\n"
+        "      if(Ln.a>0.05){\n"
+        "        col=L.rgb;\n"
+        "        vec2 cp=vec2(128.0+v_uv.x*1024.0,v_uv.y*640.0);\n"
+        "        float dd=cp.x/32.0+(u_view.x-u_view.y), ss=cp.y/16.0+(u_view.x+u_view.y);\n"
+        "        vec2 W=vec2(ss+dd,ss-dd)*0.5;\n"
+        "        vec2 q=W*(6.2831853/128.0);\n"
+        "        float t=u_time;\n"
+        "        if(Ln.a<0.875){\n"
+        "          if(Ln.a>0.625){\n"
+        "            float pu=0.5+0.5*sin(t*2.0+q.x*53.0+q.y*29.0)*sin(t*1.3-q.x*31.0+q.y*47.0);\n"
+        "            col=L.rgb*(1.0+0.20*pu)+vec3(0.10,0.04,0.17)*pu;\n"
+        "          } else {\n"
+        "            float dep=clamp((Ln.a-0.1)/0.4,0.0,1.0);\n"
+        "            vec2 k1=vec2(83.0,31.0),k2=vec2(-47.0,71.0),k3=vec2(233.0,-97.0),k4=vec2(61.0,257.0),k5=vec2(-311.0,149.0),k6=vec2(173.0,409.0);\n"
+        "            float a1=dot(k1,q)+t*1.9,a2=dot(k2,q)-t*1.6,a3=dot(k3,q)+t*3.1,a4=dot(k4,q)-t*2.7,a5=dot(k5,q)+t*4.3,a6=dot(k6,q)-t*3.9;\n"
+        "            vec2 gr=k1*cos(a1)+k2*cos(a2)*0.8+k3*cos(a3)*0.42+k4*cos(a4)*0.38+k5*cos(a5)*0.20+k6*cos(a6)*0.16;\n"
+        "            vec3 N=normalize(vec3(-gr*0.0019,1.0));\n"
+        "            vec3 V=vec3(0.6124,0.6124,0.5);\n"
+        "            float F=0.03+0.97*pow(1.0-max(dot(N,V),0.0),5.0);\n"
+        "            vec3 R=reflect(-V,N);\n"
+        "            float rs=max(dot(R,u_sun),0.0);\n"
+        "            float sp=pow(rs,260.0)*1.3+pow(rs,36.0)*0.08;\n"
+        "            float lb=dot(L.rgb,vec3(0.3,0.59,0.11));\n"
+        "            float lum=clamp(lb*3.0,0.0,1.0);\n"
+        "            vec3 w=L.rgb*(1.0+0.07*sin(a1*0.5+a4*0.5));\n"
+        "            float c1=sin(q.x*301.0+2.2*sin(q.y*173.0+t*1.1)+t*1.2), c2=sin(q.y*287.0+2.2*sin(q.x*191.0-t*0.9)-t*1.0);\n"
+        "            float cs=pow(1.0-abs(c1*c2),6.0);\n"
+        "            w+=vec3(0.10,0.17,0.16)*cs*(1.0-smoothstep(0.0,0.55,dep))*lum;\n"
+        "            col=mix(w,u_sky*(0.55+0.35*R.z)*lum,clamp(F*2.0,0.0,0.4))+u_sunc*sp*lum*(1.0-0.4*dep);\n"
+        "            if(u_reflect_on>0.5){\n"
+        "              vec2 ruv=v_uv+N.xy*vec2(4.5/1024.0,3.6/640.0);\n"
+        "              vec4 mirror=texture2D(u_reflect,ruv);\n"
+        "              float mvis=smoothstep(0.01,0.06,max(mirror.r,max(mirror.g,mirror.b)));\n"
+        "              float rstr=clamp(0.16+F*0.48,0.16,0.50)*mvis;\n"
+        "              col=mix(col,mirror.rgb*vec3(0.76,0.88,0.94),rstr);\n"
+        "            }\n"
+        "            float n=vn(W*9.0+vec2(t*0.35,-t*0.27),1152.0)*0.6+vn(W*23.0-vec2(t*0.6,t*0.5),2944.0)*0.4;\n"
+        "            float land=0.0;\n"
+        "            land+=landat_v4(vec2(1.5,0.0))+landat_v4(vec2(-1.5,0.0))+landat_v4(vec2(0.0,1.5))+landat_v4(vec2(0.0,-1.5));\n"
+        "            land+=0.6*(landat_v4(vec2(3.0,2.0))+landat_v4(vec2(-3.0,2.0))+landat_v4(vec2(3.0,-2.0))+landat_v4(vec2(-3.0,-2.0)));\n"
+        "            land/=6.4;\n"
+        "            float foam=smoothstep(0.08,0.55,land+(n-0.5)*0.55)*(0.55+0.45*sin(t*1.7+n*9.0));\n"
+        "            col=mix(col,vec3(0.90,0.95,0.98)*clamp(lb*4.0,0.35,1.0),clamp(foam*0.7,0.0,0.7));\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "    if(u_native>0.5){ vec4 e=texture2D(u_entity,vec2((128.0+v_uv.x*1024.0)/1152.0,v_uv.y)); col=col*e.a+e.rgb; }\n"
+        "    if(dk>0.5) col=col*0.40;\n"
+        "    else if(gnd<0.5) col=lut(c);\n"
+        "    gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);\n"
+        "    return;\n"
+        "  }\n"
+        "  vec4 a=texture2D(u_aux,v_uv);\n"
         "  float m=floor(a.g*255.0+0.5)/255.0, g=floor(a.r*255.0+0.5);\n"
         "  vec3 col=lut(c), under=lut(g);\n"
         "  if(u_view.z>0.5){\n"
@@ -10787,9 +10864,9 @@ static int gm_init(void) {
     g_gm.bh_src=GMU(p_blurh,"u_src");
     g_gm.bv_src=GMU(p_blurv,"u_src"); g_gm.bv_cand=GMU(p_blurv,"u_cand"); g_gm.bv_ring=GMU(p_blurv,"u_ring"); g_gm.bv_off=GMU(p_blurv,"u_off"); g_gm.bv_on=GMU(p_blurv,"u_on");
     g_gm.bv_mesh=GMU(p_blurv,"u_mesh"); g_gm.bv_mesh_on=GMU(p_blurv,"u_mesh_on");
-    g_gm.pk_owned=GMU(p_pack,"u_owned"); g_gm.pk_native=GMU(p_pack,"u_native");
+    g_gm.pk_owned=GMU(p_pack,"u_owned"); g_gm.pk_native=GMU(p_pack,"u_native"); g_gm.pk_v4=GMU(p_pack,"u_v4_native");
     g_gm.cd_owned=GMU(p_cand,"u_owned"); g_gm.cd_native=GMU(p_cand,"u_native");
-    g_gm.mp_entity=GMU(p_map,"u_entity"); g_gm.mp_native=GMU(p_map,"u_native");
+    g_gm.mp_entity=GMU(p_map,"u_entity"); g_gm.mp_native=GMU(p_map,"u_native"); g_gm.mp_v4=GMU(p_map,"u_v4_native");
     g_gm.mp_reflect=GMU(p_map,"u_reflect"); g_gm.mp_reflect_on=GMU(p_map,"u_reflect_on");
     g_gm.mp_pk=GMU(p_map,"u_pk"); g_gm.mp_aux=GMU(p_map,"u_aux"); g_gm.mp_lut=GMU(p_map,"u_lut");
     g_gm.mp_lit=GMU(p_map,"u_lit"); g_gm.mp_view=GMU(p_map,"u_view"); g_gm.mp_lsz=GMU(p_map,"u_lsz"); g_gm.mp_time=GMU(p_map,"u_time");
@@ -11033,8 +11110,12 @@ static void gm_upload(const gw_interactive_visual_snapshot *v) {
         g_bloom.BindTexture(GL_TEXTURE_2D,g_gm.t_idx);
         g_bloom.TexSubImage2D(GL_TEXTURE_2D,0,128,0,48,480,GL_RED,GL_UNSIGNED_BYTE,patch);
     }
-    /* ring terrain and heights: only the band of rows that changed since this double-buffer slot's last upload */
-    {   int a=-1,b=-1,c=-1,d=-1;
+    /* ring terrain and heights: only needed when classic 2D/hybrid fallback is active; skip 1152x640 memcmp + GL uploads in v4 native mode */
+    const int skip_ring=g_terrain_3d && !g_gl_mesh.failed && !g_t3.failed && v->terrain_mesh.count>0u;
+    if(skip_ring) {
+        g_gm.last_valid[s]=0;
+    } else {
+        int a=-1,b=-1,c=-1,d=-1;
         uint8_t *rl=g_gm.ring_last[s]; int16_t *hl=g_gm.hgt_last[s]; const int lv=g_gm.last_valid[s];
         for(int y=0;y<640;y++) {
             const size_t o=(size_t)y*1152u;
@@ -11411,7 +11492,7 @@ static void pt_draw(const gw_interactive_visual_snapshot *v,double interp_a,int 
                 int ry=(iy+v->ring_y)%rows; if(ry<0) ry+=rows;
                 if(src[(size_t)iy*pitch+ix]!=v->fx_ring[(size_t)ry*pitch+128+rx]) continue;
                 /* the UI layer (help boxes, text, the pointer) stays above the particles */
-                if(g_gm_frame && v->spr_valid && pitch==(int)GW_CANVAS_W && v->spr_mask[(size_t)iy*pitch+ix]==1u) continue;
+                if(g_gm_frame && v->spr_valid && pitch==(int)GW_CANVAS_W && (v->spr_mask[(size_t)iy*pitch+ix]&0x0Fu)==1u) continue;
             }
         }
         double lx,ly; pt_project(sx,sy,interp_a,&lx,&ly);
@@ -11663,6 +11744,7 @@ static void gm_passes(const gw_interactive_visual_snapshot *v) {
     }
     const int desired=g_terrain_3d && g_gm.mesh && !g_gl_mesh.failed;
     const int native=desired && g_native_entities;
+    const int v4_try=desired && native && !g_t3.failed && tl_init();
     const int toggled=desired!=g_gm.mesh_enabled || native!=g_gm.native_selected;
     if(!g_gm.pending && !toggled) return;
     g_gm.mesh_enabled=desired;
@@ -11672,46 +11754,51 @@ static void gm_passes(const gw_interactive_visual_snapshot *v) {
     g_bloom.ActiveTexture(GL_TEXTURE0);
     const uint64_t pt0=SDL_GetPerformanceCounter();
     g_gm.mesh_applied=desired && terrain_gl_render(g_gm.mesh,native && v->atlas_active &&
-        v->atlas_probe.draw_count && v->entity_coverage_bytes);
+        v->atlas_probe.draw_count && (v4_try || v->entity_coverage_bytes),v4_try);
     g_native_gl.valid[1]=0;
     g_gm.lit_applied=g_gm.mesh_applied && tl_render(g_gm.mesh,g_tl_scale);
     const uint64_t pt1=SDL_GetPerformanceCounter();
-    const int entities=g_gm.mesh_applied && native && native_gl_render(v,g_gm.mesh);
+    const int v4=v4_try && g_gm.mesh_applied && g_gm.lit_applied;
+    g_gm.v4_native=v4;
+    const int entities=g_gm.mesh_applied && native && native_gl_render(v,g_gm.mesh,v4);
     const uint64_t pt2=SDL_GetPerformanceCounter();
     if(toggled) g_bloom.canvas_ready=1; /* previous layer used the other renderer */
     const float ox=(float)g_gm.ring_x,oy=(float)g_gm.ring_y;
     gm_target(g_bloom.canvas_tex[1]);
     g_bloom.UseProgram(g_gm.p_pack);
-    gm_bind(0,g_gm.t_idx,g_gm.pk_idx); gm_bind(1,g_gm.t_ring,g_gm.pk_ring); gm_bind(2,g_gm.t_hgt,g_gm.pk_hgt); gm_bind(3,g_gm.t_kind,g_gm.pk_kind);
-    gm_bind(4,g_gm.mesh_applied?g_gl_mesh.color:g_gm.t_kind,g_gm.pk_mesh); gm_bind(5,g_gm.t_msk,g_gm.pk_mask);
+    gm_bind(0,g_gm.t_idx,g_gm.pk_idx); gm_bind(1,v4?0u:g_gm.t_ring,g_gm.pk_ring); gm_bind(2,v4?0u:g_gm.t_hgt,g_gm.pk_hgt); gm_bind(3,g_gm.t_kind,g_gm.pk_kind);
+    gm_bind(4,(!v4 && g_gm.mesh_applied)?g_gl_mesh.color:g_gm.t_kind,g_gm.pk_mesh); gm_bind(5,g_gm.t_msk,g_gm.pk_mask);
     g_bloom.Uniform1f(g_gm.pk_mesh_on,g_gm.mesh_applied?1.0f:0.0f);
     g_bloom.Uniform1f(g_gm.pk_lit_on,g_gm.lit_applied?1.0f:0.0f);
     gm_bind(6,g_bloom.lut_tex,g_gm.pk_plut);
-    gm_bind(7,entities?g_native_gl.mask:g_gm.t_msk,g_gm.pk_owned);
+    gm_bind(7,(!v4 && entities)?g_native_gl.mask:g_gm.t_msk,g_gm.pk_owned);
     g_bloom.Uniform1f(g_gm.pk_native,entities?1.0f:0.0f);
+    g_bloom.Uniform1f(g_gm.pk_v4,v4?1.0f:0.0f);
     g_bloom.Uniform2f(g_gm.pk_off,ox,oy); g_bloom.Uniform1f(g_gm.pk_th,g_gm.th?1.0f:0.0f);
     bloom_draw_quad(-1.0f,-1.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f);
-    const int run_2d_shadows=g_gm.shadows;
-    if(run_2d_shadows) {
-        gm_target(g_gm.tmp1);
-        g_bloom.UseProgram(g_gm.p_cand);
-        gm_bind(0,g_gm.t_idx,g_gm.cd_idx); gm_bind(1,g_gm.t_ring,g_gm.cd_ring); gm_bind(2,g_gm.t_msk,g_gm.cd_msk);
-        gm_bind(3,g_gm.t_shade,g_gm.cd_shade); gm_bind(4,g_bloom.lut_tex,g_gm.cd_lut); gm_bind(5,g_gm.t_kind,g_gm.cd_kind);
-        gm_bind(6,entities?g_native_gl.mask:g_gm.t_msk,g_gm.cd_owned);
-        g_bloom.Uniform1f(g_gm.cd_native,entities?1.0f:0.0f);
-        g_bloom.Uniform2f(g_gm.cd_off,ox,oy);
-        bloom_draw_quad(-1.0f,-1.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f);
-        gm_target(g_gm.tmp2);
-        g_bloom.UseProgram(g_gm.p_blurh); gm_bind(0,g_gm.tmp1,g_gm.bh_src);
+    const int run_2d_shadows=g_gm.shadows && !v4;
+    if(!v4) {
+        if(run_2d_shadows) {
+            gm_target(g_gm.tmp1);
+            g_bloom.UseProgram(g_gm.p_cand);
+            gm_bind(0,g_gm.t_idx,g_gm.cd_idx); gm_bind(1,g_gm.t_ring,g_gm.cd_ring); gm_bind(2,g_gm.t_msk,g_gm.cd_msk);
+            gm_bind(3,g_gm.t_shade,g_gm.cd_shade); gm_bind(4,g_bloom.lut_tex,g_gm.cd_lut); gm_bind(5,g_gm.t_kind,g_gm.cd_kind);
+            gm_bind(6,entities?g_native_gl.mask:g_gm.t_msk,g_gm.cd_owned);
+            g_bloom.Uniform1f(g_gm.cd_native,entities?1.0f:0.0f);
+            g_bloom.Uniform2f(g_gm.cd_off,ox,oy);
+            bloom_draw_quad(-1.0f,-1.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f);
+            gm_target(g_gm.tmp2);
+            g_bloom.UseProgram(g_gm.p_blurh); gm_bind(0,g_gm.tmp1,g_gm.bh_src);
+            bloom_draw_quad(-1.0f,-1.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f);
+        }
+        gm_target(g_gm.aux[1]);
+        g_bloom.UseProgram(g_gm.p_blurv);
+        gm_bind(0,g_gm.tmp2,g_gm.bv_src); gm_bind(1,g_gm.tmp1,g_gm.bv_cand); gm_bind(2,g_gm.t_ring,g_gm.bv_ring);
+        gm_bind(3,g_gm.mesh_applied?g_gl_mesh.color:g_gm.t_kind,g_gm.bv_mesh);
+        g_bloom.Uniform1f(g_gm.bv_mesh_on,g_gm.mesh_applied?1.0f:0.0f);
+        g_bloom.Uniform2f(g_gm.bv_off,ox,oy); g_bloom.Uniform1f(g_gm.bv_on,run_2d_shadows?1.0f:0.0f);
         bloom_draw_quad(-1.0f,-1.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f);
     }
-    gm_target(g_gm.aux[1]);
-    g_bloom.UseProgram(g_gm.p_blurv);
-    gm_bind(0,g_gm.tmp2,g_gm.bv_src); gm_bind(1,g_gm.tmp1,g_gm.bv_cand); gm_bind(2,g_gm.t_ring,g_gm.bv_ring);
-    gm_bind(3,g_gm.mesh_applied?g_gl_mesh.color:g_gm.t_kind,g_gm.bv_mesh);
-    g_bloom.Uniform1f(g_gm.bv_mesh_on,g_gm.mesh_applied?1.0f:0.0f);
-    g_bloom.Uniform2f(g_gm.bv_off,ox,oy); g_bloom.Uniform1f(g_gm.bv_on,run_2d_shadows?1.0f:0.0f);
-    bloom_draw_quad(-1.0f,-1.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f, 0.0f,0.0f,1.0f,1.0f);
     g_bloom.ActiveTexture(GL_TEXTURE0);
     g_gm.pending=0; g_gm.have=g_gm.have<3?g_gm.have+1:3; g_gm_npass++;
     if(g_ptim_on==1 || g_stut_on==1) {
@@ -11788,6 +11875,7 @@ static int gm_map(const gw_interactive_visual_snapshot *v,const gw_present_geo *
     g_bloom.ClearColor(0.0f,0.0f,0.0f,1.0f); g_bloom.Clear(GL_COLOR_BUFFER_BIT);
     g_bloom.Enable(GL_SCISSOR_TEST); g_bloom.Scissor((int)(128.0*g_gm.map_w/vw),0,g_gm.map_w,g_gm.map_h);
     g_bloom.UseProgram(g_gm.p_map);
+    g_bloom.Uniform1f(g_gm.mp_v4,g_gm.v4_native?1.0f:0.0f);
     g_bloom.ActiveTexture(GL_TEXTURE1); g_bloom.BindTexture(GL_TEXTURE_2D,g_bloom.lut_tex); g_bloom.Uniform1i(g_gm.mp_lut,1);
     g_bloom.Uniform1i(g_gm.mp_aux,5);
     g_bloom.Uniform1i(g_gm.mp_lit,7);
@@ -11844,7 +11932,7 @@ static int bloom_render_and_composite(const gw_interactive_visual_snapshot *v,SD
     const int fc_on=freecam_active();
     const int bloom_on=fc_on?0:bloom_active(v),ao_on0=fc_on?0:ao_gpu_active(v),part_on=fc_on?0:part_active(v),wt_on0=fc_on?0:(fx_active(v) && !g_bloom.wt_failed);
     const int active=(bloom_on || ao_on0 || part_on || wt_on0 || g_gm_frame || g_gm.pending) && bloom_ensure_init(g_present_w) && g_bloom.view_tex[1];
-    const int ao_on=active && ao_on0 && g_bloom.fbo_ao;
+    const int ao_on=active && ao_on0 && g_bloom.fbo_ao && !(g_gm_frame && g_gm.v4_native);
     {   static int last_ao=-1; if(ao_on!=last_ao) { last_ao=ao_on; gw_flag_trace("TRACE terrain_ao gpu=%d strength=%.2f%c",ao_on,(double)g_ini_terrain_ao_strength,10); } }
     if(active!=g_bloom.last_active) {
         g_bloom.last_active=active;
@@ -12090,6 +12178,16 @@ static int bloom_render_and_composite(const gw_interactive_visual_snapshot *v,SD
    from the simulation); a 3 s limit guarantees the view always opens. Host presentation only. */
 static int g_curtain_state;      /* 0 open, 1 black, 2 fading in */
 static uint64_t g_curtain_t0,g_curtain_tf;
+static int mission_2d_blocked(const uint8_t *mem) {
+    if(!g_cli_play_mode || !g_terrain_3d || g_gl_mesh.failed) return 0;
+    if(g_entry_ifc==0x0035FE9Au) return 1;
+    if(mem) {
+        const uint32_t cur=*(const uint32_t *)(mem+0x002EF7E8u);
+        const uint32_t pend=*(const uint32_t *)(mem+0x002EF7ECu);
+        if(cur==0x0035FE9Au || pend==0x0035FE9Au) return 1;
+    }
+    return 0;
+}
 static int curtain_ready(const gw_interactive_visual_snapshot *v) {
     if(!v || !v->valid || !v->in_mission) return 0;
     if(g_ws_requested && g_present_w!=854) return 0;
@@ -12099,6 +12197,7 @@ static int curtain_ready(const gw_interactive_visual_snapshot *v) {
     if(want_gm && !g_gm_frame) return 0;
     if(want_gm && g_terrain_3d && v->terrain_mesh.count && !g_gl_mesh.failed) {
         if(!g_gm.mesh_applied || (!g_t3.failed && !g_gm.lit_applied)) return 0;
+        if(g_native_entities && !g_t3.failed && !g_gm.v4_native) return 0;
         if(g_ini_terrain_3d_biome_presets && v->terrain_mesh.b32_name[0] && !g_t3.failed && g_t3.biome!=g_pt_biome) return 0;
         if(g_ini_terrain_3d_hd_tiles && g_hd_on && v->terrain_mesh.b32_name[0] && !g_t3.failed &&
            (strcmp(g_hd.bank,v->terrain_mesh.b32_name) || g_hd.state==1 || g_hd.state==2)) return 0;
@@ -12133,7 +12232,7 @@ static int curtain_frame(const gw_interactive_visual_snapshot *v) {
     int force_black_3d=0;
     const int in_mis=v && v->valid && v->in_mission;
     const int want_3d=g_terrain_3d && !g_gl_mesh.failed && !g_t3.failed && g_ws_requested && g_ws_canvas && !g_gm.failed && !g_bloom.failed;
-    const int ready_3d=g_gm_frame && g_gm.mesh_applied && g_gm.lit_applied;
+    const int ready_3d=g_gm_frame && g_gm.mesh_applied && g_gm.lit_applied && (!g_native_entities || g_gm.v4_native);
     if(in_mis && want_3d && !ready_3d) {
         if(!wait3d_t0) wait3d_t0=now;
         if(now-wait3d_t0<2u*fq) force_black_3d=1;
@@ -12158,8 +12257,8 @@ static int curtain_frame(const gw_interactive_visual_snapshot *v) {
         if(sfl_on<0) { const char *e=getenv("GW_STARTUP_FRAME_LOG"); sfl_on=e && e[0]=='1'; }
         if(sfl_on && sfl_n<15u) {
             sfl_n++;
-            gw_flag_trace("TRACE startup_frame n=%u gm=%d mesh=%d lit=%d curtain_a=%.2f force_black=%d legacy_2d_shown=%d%c",
-                sfl_n,g_gm_frame,g_gm.mesh_applied,g_gm.lit_applied,a,force_black_3d,(a<0.99 && !ready_3d)?1:0,10);
+            gw_flag_trace("TRACE startup_frame n=%u gm=%d mesh=%d lit=%d v4=%d curtain_a=%.2f force_black=%d legacy_2d_shown=%d%c",
+                sfl_n,g_gm_frame,g_gm.mesh_applied,g_gm.lit_applied,g_gm.v4_native,a,force_black_3d,(a<0.99 && !ready_3d)?1:0,10);
         }
     }
     if(a<=0.0) return 1;
@@ -12275,6 +12374,17 @@ static int present_ifclevel_demo_frame_ex(const uint8_t *pixels,const uint8_t *p
         }
     }
     g_interactive_window_started=1;
+    if(!visual && g_interactive_demo_mode && mission_2d_blocked(guest_memory)) {
+        g_curtain_state=1;
+        g_curtain_t0=SDL_GetPerformanceCounter();
+        SDL_SetRenderTarget(g_ifclevel_demo_renderer,NULL);
+        SDL_SetRenderDrawColor(g_ifclevel_demo_renderer,0,0,0,255);
+        SDL_RenderClear(g_ifclevel_demo_renderer);
+        SDL_RenderPresent(g_ifclevel_demo_renderer);
+        {   const char *e=getenv("GW_STARTUP_FRAME_LOG");
+            if(e && e[0]=='1') gw_flag_trace("TRACE startup_frame site=legacy_null_visual legacy_2d_shown=0%c",10); }
+        return 1;
+    }
     if(upload_texture || (g_terrain_modern_backend && g_terrain_render_frames==0u)) {
         if(g_terrain_modern_backend) {
             const uint64_t extract_start=SDL_GetPerformanceCounter();
@@ -13067,6 +13177,11 @@ static int present_ifclevel_demo_frame_ex(const uint8_t *pixels,const uint8_t *p
                     double mox=0,moy=0,lx=0,ly=0; present_window_to_output(mx,my,geo.ow,geo.oh,&mox,&moy);
                     present_output_to_logical(&geo,mox,moy,&lx,&ly);
                     if((int)lx==ptr_x && (int)ly==ptr_y) { ox=mox; oy=moy; }
+                }
+                {   static int qcx_init,qcx=-1,qcy=-1;
+                    if(!qcx_init) { qcx_init=1; const char *ex=getenv("GW_QA_CURSOR_X"),*ey=getenv("GW_QA_CURSOR_Y");
+                        if(ex && ey && ex[0] && ey[0]) { qcx=atoi(ex); qcy=atoi(ey); } }
+                    if(qcx>=0 && qcy>=0) present_logical_to_output(&geo,(double)qcx,(double)qcy,&ox,&oy);
                 }
                 const SDL_FRect pointer_dst={(float)(ox+ptr_hot_x*sc),(float)(oy+ptr_hot_y*sc),(float)(64*sc),(float)(64*sc)};
                 SDL_RenderCopyF(g_ifclevel_demo_renderer,pointer_texture,NULL,&pointer_dst);
@@ -14417,8 +14532,22 @@ static int present_draw_sdl(const uint8_t *pixels,const uint8_t *palette,
     /* The interactive entry reuses the verified native bootstrap, but does
        not show transient test-capture windows before the live turn-420 view. */
     if(g_interactive_demo_mode && !g_interactive_window_started) return 1;
-    if(g_ifclevel_demo_mode)
+    if(g_ifclevel_demo_mode) {
+        if(mission_2d_blocked(guest_memory)) {
+            if(g_ifclevel_demo_renderer) {
+                g_curtain_state=1;
+                g_curtain_t0=SDL_GetPerformanceCounter();
+                SDL_SetRenderTarget(g_ifclevel_demo_renderer,NULL);
+                SDL_SetRenderDrawColor(g_ifclevel_demo_renderer,0,0,0,255);
+                SDL_RenderClear(g_ifclevel_demo_renderer);
+                SDL_RenderPresent(g_ifclevel_demo_renderer);
+            }
+            {   const char *e=getenv("GW_STARTUP_FRAME_LOG");
+                if(e && e[0]=='1') gw_flag_trace("TRACE startup_frame site=present_draw_sdl legacy_2d_shown=0%c",10); }
+            return 1;
+        }
         return present_ifclevel_demo_frame(pixels,palette,capture_path);
+    }
     if(!sdl_input_initialized && SDL_Init(SDL_INIT_VIDEO)!=0) { fprintf(stderr,"SDL_Init: %s\n",SDL_GetError()); return 0; }
     sdl_input_initialized=1;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"0");
@@ -16811,8 +16940,19 @@ static int vga_palette_io(unsigned int operation,unsigned int port,unsigned int 
                 if (!lit) g_fadeclip_valid=0;   /* faded to black: later steps belong to the next screen */
             } else if (ws && ws+640u*480u<=GUEST_LIMIT) {
                 SDL_PumpEvents();
-                (void)present_ifclevel_demo_frame(g_title_pointer_memory+ws,vga_dac,NULL);
-                SDL_Delay(14u);
+                if(mission_2d_blocked(g_title_pointer_memory)) {
+                    g_curtain_state=1;
+                    g_curtain_t0=SDL_GetPerformanceCounter();
+                    SDL_SetRenderTarget(g_ifclevel_demo_renderer,NULL);
+                    SDL_SetRenderDrawColor(g_ifclevel_demo_renderer,0,0,0,255);
+                    SDL_RenderClear(g_ifclevel_demo_renderer);
+                    SDL_RenderPresent(g_ifclevel_demo_renderer);
+                    {   const char *e=getenv("GW_STARTUP_FRAME_LOG");
+                        if(e && e[0]=='1') gw_flag_trace("TRACE startup_frame site=0x3C9 legacy_2d_shown=0%c",10); }
+                } else {
+                    (void)present_ifclevel_demo_frame(g_title_pointer_memory+ws,vga_dac,NULL);
+                    SDL_Delay(14u);
+                }
             }
         }
         return 1;
@@ -20598,30 +20738,115 @@ static unsigned poll_sdl_into_lbdisplay(uint8_t *memory) {
         }
     }
     if(g_ifclevel_demo_mode && g_interactive_demo_mode && g_ifclevel_demo_window) {
-        int hx=0,hy=0;
-        const Uint32 raw_buttons=SDL_GetMouseState(&hx,&hy);
-        const Uint32 buttons=freecam_is_alt_drag()?(raw_buttons&~(Uint32)SDL_BUTTON(SDL_BUTTON_LEFT)):raw_buttons;
-        int x=hx,y=hy;
-        const int mapped=map_interactive_window_to_game(hx,hy,&x,&y);
-        if(mapped) {
-            if(mapped==1) {
-                if(memory) {
-                    *(int32_t *)(memory+0x00376AA8u)=x;
-                    *(int32_t *)(memory+0x00376AACu)=y;
-                    memory[0x00376AC2u]=(buttons&SDL_BUTTON(SDL_BUTTON_LEFT))?1u:0u;
-                    memory[0x00376AC3u]=(buttons&SDL_BUTTON(SDL_BUTTON_RIGHT))?1u:0u;
-                    if(trace_mouse) fprintf(stderr,"TRACE sdl_mouse_state_read turn=%u SDL_GetMouseState=%d,%d buttons=%08x -> raw=edge:%02x held:%02x mousebyte:%02x\n",trace_turn,hx,hy,buttons,memory[0x00376ABFu],memory[0x00376AC2u],memory[0x002F146Du]);
+        static int qa_cur_init,qa_cur_on;
+        if(!qa_cur_init) {
+            qa_cur_init=1;
+            const char *ex=getenv("GW_QA_CURSOR_X"),*ey=getenv("GW_QA_CURSOR_Y");
+            qa_cur_on=ex && ey && ex[0] && ey[0];
+        }
+        if(!qa_cur_on && SDL_GetMouseFocus()==g_ifclevel_demo_window) {
+            int hx=0,hy=0;
+            const Uint32 raw_buttons=SDL_GetMouseState(&hx,&hy);
+            const Uint32 buttons=freecam_is_alt_drag()?(raw_buttons&~(Uint32)SDL_BUTTON(SDL_BUTTON_LEFT)):raw_buttons;
+            int x=hx,y=hy;
+            const int mapped=map_interactive_window_to_game(hx,hy,&x,&y);
+            if(mapped) {
+                if(mapped==1) {
+                    if(memory) {
+                        *(int32_t *)(memory+0x00376AA8u)=x;
+                        *(int32_t *)(memory+0x00376AACu)=y;
+                        memory[0x00376AC2u]=(buttons&SDL_BUTTON(SDL_BUTTON_LEFT))?1u:0u;
+                        memory[0x00376AC3u]=(buttons&SDL_BUTTON(SDL_BUTTON_RIGHT))?1u:0u;
+                        if(trace_mouse) fprintf(stderr,"TRACE sdl_mouse_state_read turn=%u SDL_GetMouseState=%d,%d buttons=%08x -> raw=edge:%02x held:%02x mousebyte:%02x\n",trace_turn,hx,hy,buttons,memory[0x00376ABFu],memory[0x00376AC2u],memory[0x002F146Du]);
+                    } else {
+                        SDL_LockMutex(g_interactive_input_mutex);
+                        g_interactive_input_x=x; g_interactive_input_y=y; g_interactive_input_valid=1;
+                        g_interactive_input_left_held=g_interactive_input_left_edge ||
+                            (buttons&SDL_BUTTON(SDL_BUTTON_LEFT));
+                        g_interactive_input_right_held=(buttons&SDL_BUTTON(SDL_BUTTON_RIGHT))?1:0;
+                        SDL_UnlockMutex(g_interactive_input_mutex);
+                    }
                 } else {
-                    SDL_LockMutex(g_interactive_input_mutex);
-                    g_interactive_input_x=x; g_interactive_input_y=y; g_interactive_input_valid=1;
-                    g_interactive_input_left_held=g_interactive_input_left_edge ||
-                        (buttons&SDL_BUTTON(SDL_BUTTON_LEFT));
-                    g_interactive_input_right_held=(buttons&SDL_BUTTON(SDL_BUTTON_RIGHT))?1:0;
-                    SDL_UnlockMutex(g_interactive_input_mutex);
+                    if(memory) { memory[0x00376AC2u]=0u; memory[0x00376AC3u]=0u; }
                 }
-            } else {
-                if(memory) { memory[0x00376AC2u]=0u; memory[0x00376AC3u]=0u; }
             }
+        }
+        /* Opt-in focus-free QA hooks (unused in normal play) */
+        {   static int q_init,qcx=-1,qcy=-1,q_west=0,qd_on=0,qd_x0,qd_y0,qd_x1,qd_y1,qd_f0,qd_f1;
+            static const char *q_keys=NULL; static int q_last_f=-1;
+            if(!q_init) {
+                q_init=1;
+                const char *ex=getenv("GW_QA_CURSOR_X"),*ey=getenv("GW_QA_CURSOR_Y");
+                if(ex && ey && ex[0] && ey[0]) { qcx=atoi(ex); qcy=atoi(ey); }
+                const char *ew=getenv("GW_QA_PAN_WEST"); q_west=ew && ew[0]=='1';
+                const char *ed=getenv("GW_QA_DRAG_BOX");
+                if(ed && ed[0] && sscanf(ed,"%d:%d:%d:%d:%d:%d",&qd_x0,&qd_y0,&qd_x1,&qd_y1,&qd_f0,&qd_f1)==6) qd_on=1;
+                q_keys=getenv("GW_QA_KEYS");
+            }
+            const int fr=(int)g_interactive_frame_count;
+            if(q_west && !memory && fr>=4 && fr!=q_last_f) {
+                interactive_mailbox_key(0x4Bu,1,0xCBu);
+            }
+            if(qcx>=0 && qcy>=0 && !memory) {
+                int gx=qcx,gy=qcy;
+                if(g_canvas_live && qcx>=128) {
+                    gx=(int)(GW_CANVAS_VX0+g_zoom_x+((double)qcx-128.0)/g_zoom);
+                    gy=(int)(GW_CANVAS_VY0+g_zoom_y+(double)qcy/g_zoom);
+                }
+                if(gx<0) gx=0; if(gx>=(int)GW_CANVAS_W) gx=(int)GW_CANVAS_W-1;
+                if(gy<0) gy=0; if(gy>=(int)GW_CANVAS_H) gy=(int)GW_CANVAS_H-1;
+                SDL_LockMutex(g_interactive_input_mutex);
+                g_interactive_input_x=gx; g_interactive_input_y=gy; g_interactive_input_valid=1;
+                SDL_UnlockMutex(g_interactive_input_mutex);
+            }
+            if(qd_on && !memory && fr>=qd_f0 && fr<=qd_f1) {
+                const int lx=(fr<qd_f0+4)?qd_x0:qd_x1, ly=(fr<qd_f0+4)?qd_y0:qd_y1;
+                int gx=lx,gy=ly;
+                if(g_canvas_live && lx>=128) {
+                    gx=(int)(GW_CANVAS_VX0+g_zoom_x+((double)lx-128.0)/g_zoom);
+                    gy=(int)(GW_CANVAS_VY0+g_zoom_y+(double)ly/g_zoom);
+                }
+                if(fr==qd_f0) interactive_mailbox_mouse(gx,gy,SDL_MOUSEBUTTONDOWN,SDL_BUTTON_LEFT);
+                else if(fr==qd_f1) interactive_mailbox_mouse(gx,gy,SDL_MOUSEBUTTONUP,SDL_BUTTON_LEFT);
+                else interactive_mailbox_mouse(gx,gy,SDL_MOUSEMOTION,0u);
+            }
+            if(q_keys && q_keys[0] && fr!=q_last_f) {
+                const char *p=q_keys;
+                while(*p) {
+                    int kf=-1; char act[32]={0}; int ax=0,ay=0;
+                    if(sscanf(p,"%d:%31[^,]",&kf,act)==2 && kf==fr) {
+                        if(!strcmp(act,"ctrl_f9") || !strcmp(act,"ctrl_f10") || !strcmp(act,"ctrl_f11") || !strcmp(act,"ctrl_f12")) {
+                            SDL_Event kev; memset(&kev,0,sizeof kev);
+                            kev.type=SDL_KEYDOWN; kev.key.keysym.mod=KMOD_LCTRL;
+                            kev.key.keysym.sym=!strcmp(act,"ctrl_f9")?SDLK_F9:!strcmp(act,"ctrl_f10")?SDLK_F10:!strcmp(act,"ctrl_f11")?SDLK_F11:SDLK_F12;
+                            host_controls_event(&kev);
+                            kev.type=SDL_KEYUP; host_controls_event(&kev);
+                        } else if(!strcmp(act,"esc") && !memory) {
+                            interactive_mailbox_key(0x01u,1,0x01u);
+                        } else if(!strcmp(act,"esc_up") && !memory) {
+                            interactive_mailbox_key(0x01u,0,0x01u);
+                        } else if(sscanf(act,"click_%d_%d",&ax,&ay)==2 && !memory) {
+                            int gx=ax,gy=ay;
+                            if(g_canvas_live && ax>=128) { gx=(int)(GW_CANVAS_VX0+g_zoom_x+((double)ax-128.0)/g_zoom); gy=(int)(GW_CANVAS_VY0+g_zoom_y+(double)ay/g_zoom); }
+                            interactive_mailbox_mouse(gx,gy,SDL_MOUSEBUTTONDOWN,SDL_BUTTON_LEFT);
+                        } else if(sscanf(act,"uclick_%d_%d",&ax,&ay)==2 && !memory) {
+                            int gx=ax,gy=ay;
+                            if(g_canvas_live && ax>=128) { gx=(int)(GW_CANVAS_VX0+g_zoom_x+((double)ax-128.0)/g_zoom); gy=(int)(GW_CANVAS_VY0+g_zoom_y+(double)ay/g_zoom); }
+                            interactive_mailbox_mouse(gx,gy,SDL_MOUSEBUTTONUP,SDL_BUTTON_LEFT);
+                        } else if(sscanf(act,"rclick_%d_%d",&ax,&ay)==2 && !memory) {
+                            int gx=ax,gy=ay;
+                            if(g_canvas_live && ax>=128) { gx=(int)(GW_CANVAS_VX0+g_zoom_x+((double)ax-128.0)/g_zoom); gy=(int)(GW_CANVAS_VY0+g_zoom_y+(double)ay/g_zoom); }
+                            interactive_mailbox_mouse(gx,gy,SDL_MOUSEBUTTONDOWN,SDL_BUTTON_RIGHT);
+                        } else if(sscanf(act,"urclick_%d_%d",&ax,&ay)==2 && !memory) {
+                            int gx=ax,gy=ay;
+                            if(g_canvas_live && ax>=128) { gx=(int)(GW_CANVAS_VX0+g_zoom_x+((double)ax-128.0)/g_zoom); gy=(int)(GW_CANVAS_VY0+g_zoom_y+(double)ay/g_zoom); }
+                            interactive_mailbox_mouse(gx,gy,SDL_MOUSEBUTTONUP,SDL_BUTTON_RIGHT);
+                        }
+                    }
+                    const char *c=strchr(p,','); p=c?c+1:"";
+                }
+            }
+            q_last_f=fr;
         }
     }
     return n;
@@ -21112,7 +21337,7 @@ static int run_interactive_title_menu(uint8_t *memory,uint32_t wscreen_guest) {
             }
         }
         (void)poll_sdl_into_lbdisplay(memory);
-        if((g_cli_load_save || g_cli_level) && frames>=20u) title_autoclick_new_game(memory,frames-20u);
+        if((g_cli_load_save || g_cli_level || getenv("GW_QA_IFCLEVEL_CLICK")) && frames>=20u) title_autoclick_new_game(memory,frames-20u);
         if(g_ifclevel_demo_closed) break;
         gw_recomp_context input_ctx={0},update_ctx={0},draw_ctx={0},palette_ctx={0},timer_ctx={0};
         if(!gw_original_game_pre_update(memory)) {
@@ -21446,6 +21671,7 @@ static void ev_add(int e,uint32_t off) { const int x=(int)(off%g_spr_w),y=(int)(
    only the callers that draw cast shadows count as shadow; the others (translucent sprites drawn through the same
    shade remap, e.g. a plant under the pointer) are sprites. g_shadow_callers: bit k = caller k is a shadow. */
 static volatile int g_shade_caller;
+static volatile int g_ws_in_post_map;
 static unsigned g_shadow_callers=0x3FFu;
 static uint32_t g_shade_caller_n[10];
 void gw_shade_caller(int k) { g_shade_caller=k; }
@@ -21474,11 +21700,26 @@ static void write_probe_observer(uint32_t va,recomp_segment_id seg,uint16_t sel,
         if(va==0x0008E4A1u) {                                                     /* shade remap of the pixel below */
             const int k=g_shade_caller>=0 && g_shade_caller<=9?g_shade_caller:0; g_shade_caller_n[k]+=n;
             if(k==1) ev_add(0,lin-g_spr_lo);
+            const uint8_t hi=g_ws_in_post_map?0x30u:0x00u;
             const uint8_t mv=(uint8_t)(2+k);                                      /* 2 + caller: QA can tell them apart */
-            if(g_shadow_callers>>k&1u) { for(uint32_t i=0;i<n;i++) if(m[i]!=1u) m[i]=mv; }
-            else memset(m,1,n);                                                   /* translucent sprite: a sprite pixel */
+            if((g_shadow_callers>>k)&1u) {
+                for(uint32_t i=0;i<n;i++) {
+                    const uint8_t lo=m[i]&0x0Fu;
+                    m[i]=(uint8_t)((lo==1u?1u:mv)|hi);
+                }
+            } else {
+                for(uint32_t i=0;i<n;i++) m[i]=(uint8_t)(1u|hi);                  /* translucent sprite: a sprite pixel */
+            }
+        } else {
+            /* Pass 4 whitelist high nibble: 0x00=discard (3D entity, LbMouse restore, ring copy, 2D terrain),
+               0x10=post-map UI/HUD/dialogs, 0x20=in-map non-3D indicators/effects/drag-box. */
+            const int excl=(va>=0x000A1000u && va<0x000A2000u) ||
+                           (va>=0x0001C600u && va<0x0001D000u) ||
+                           (va>=0x000E1900u && va<0x000E9000u);
+            const uint8_t hi=(excl || g_entity_atlas_slot>0u)?0x00u:(g_ws_in_post_map?0x10u:0x20u);
+            memset(m,(uint8_t)(1u|hi),n);
+            if(va==0x0009941Eu || va==0x0009946Eu) ev_add(1,lin-g_spr_lo);
         }
-        else { memset(m,1,n); if(va==0x0009941Eu || va==0x0009946Eu) ev_add(1,lin-g_spr_lo); }   /* a sprite pixel, on top */
         g_spr_writes++;
     }
     if(g_wp_phase<0 || lin<g_wp_lo || lin>=g_wp_hi) return;
@@ -21489,6 +21730,7 @@ static void write_probe_observer(uint32_t va,recomp_segment_id seg,uint16_t sel,
 /* IFCMain::Draw entry. The legacy 640x480 surface can be observed during
    the initial mission sequence before the full canvas is installed. */
 void gw_entity_coverage_begin_frame(void) {
+    g_ws_in_post_map=0;
     if(!g_cli_play_mode || !guest_memory || (!g_ws_canvas && !g_atlas_log_enabled)) return;
     static unsigned reports;
     if(g_atlas_log_enabled && g_entity_coverage_state.bytes && g_entity_coverage_attempts && reports<12u) {
@@ -22164,6 +22406,7 @@ static void info_after_draw(void) {
    saved map colour back before anything else sees the frame. The sentinel alternates between two values. */
 static uint8_t g_hud_saved[480u*48u],g_hud_sentinel=0xFEu; static int g_hud_filled;
 static void hud_watch_after_map(void) {
+    g_ws_in_post_map=1;
     if(!guest_memory || *(const uint32_t *)(guest_memory+0x00376A78u)!=GW_CANVAS_W || g_hud_filled) return;
     g_hud_ws=*(const uint32_t *)(guest_memory+0x00376A5Cu);
     if(!g_hud_ws || g_hud_ws>GUEST_LIMIT-GW_CANVAS_W*480u) return;
@@ -27403,6 +27646,10 @@ int main(int argc,char **argv) {
                 }
             }
             if(pending && pending!=current) {
+                if(pending==0x0035FE9Au && g_cli_play_mode && g_terrain_3d && !g_gl_mesh.failed) {
+                    g_curtain_state=1;
+                    g_curtain_t0=SDL_GetPerformanceCounter();
+                }
                 if(ifclevel_manual)
                     gw_flag_trace("TRACE ifclevel_manual leaving frame=%u level_byte=%u mission=%u current=%08x pending=%08x\n",tick,
                         memory[0x002F2123u+memory[0x002F1431u]*0x70Du],memory[0x002F2123u+memory[0x002F1431u]*0x70Du]+1u,

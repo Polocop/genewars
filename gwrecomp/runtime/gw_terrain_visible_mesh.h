@@ -142,7 +142,9 @@ typedef struct gw_terrain_mesh_draw {
     /* the whole planet's height grid (cell +2, raw signed), the display origin and the projection's height scale:
        lighting, shadows and water depth of the 3D terrain (presentation only) */
     int16_t planet_h[128u*128u];
-    int view_col,view_row,height_scale;
+    uint8_t planet_exp[128u*128u];
+    uint8_t planet_water[128u*128u];
+    int view_col,view_row,height_scale,water_tile_slot;
     /* HD terrain overrides and biome presets: the guest address of each atlas slot's texels and the B32 bank the
        level loaded: 0x5CAF0 formats "data\\b32%c.dat" with 'a' + header[0x1C5B] (the level file sits at 0x2F1A28, so
        the byte is 0x2F3683: 0 A .. 3 D) into the buffer whose pointer is at 0x2EEC8C */
@@ -161,6 +163,7 @@ static inline void gw_terrain_prepare_draw(const uint8_t *ds,size_t bound,unsign
     const size_t count=gw_terrain_build_visible(ds,width,height,mesh,GW_TERRAIN_GPU_FIXTURE_CAP);
     unsigned tiles=0;
     draw->count=0;
+    draw->water_tile_slot=-1;
     draw->height_scale=(int)gw_terrain_read_u32(ds+GW_TERRAIN_HEIGHT_SCALE);
     draw->view_col=gw_terrain_read_i16(ds+GW_TERRAIN_MAP_DISPLAY);
     draw->view_row=gw_terrain_read_i16(ds+GW_TERRAIN_MAP_DISPLAY+2);
@@ -174,8 +177,13 @@ static inline void gw_terrain_prepare_draw(const uint8_t *ds,size_t bound,unsign
     }
     if(count) {
         const uint8_t *map=ds+GW_TERRAIN_MAP;
-        for(unsigned i=0;i<128u*128u;i++) draw->planet_h[i]=gw_terrain_read_i16(map+14u*i+2u);
+        for(unsigned i=0;i<128u*128u;i++) {
+            draw->planet_h[i]=gw_terrain_read_i16(map+14u*i+2u);
+            draw->planet_exp[i]=map[14u*i+12u];
+            draw->planet_water[i]=(uint8_t)(map[14u*i+4u]==0u?1u:0u);
+        }
     }
+    const uint32_t water_tex=gw_terrain_read_u32(ds+GW_TERRAIN_B32_TABLE);
     for(size_t i=0;i<count;i++) {
         const gw_terrain_visible_triangle *tri=&mesh[i];
         const uint32_t tex=tri->texture;
@@ -188,6 +196,7 @@ static inline void gw_terrain_prepare_draw(const uint8_t *ds,size_t bound,unsign
             for(unsigned row=0;row<32;row++)
                 memcpy(draw->texels[slot]+32u*row,ds+tex+256u*row,32u);
         }
+        if(tex==water_tex) draw->water_tile_slot=(int)slot;
         for(unsigned k=0;k<3;k++) {
             const gw_terrain_gpu_vertex *v=&tri->vertex[k];
             draw->vertex[3*i+k]=(gw_terrain_mesh_vertex){
@@ -196,6 +205,14 @@ static inline void gw_terrain_prepare_draw(const uint8_t *ds,size_t bound,unsign
                 (float)tri->wc[k],(float)tri->wr[k],(float)v->height*(float)draw->height_scale
             };
         }
+    }
+    if(count && draw->water_tile_slot<0 && water_tex && water_tex<=bound-(31u*256u+32u) && tiles<GW_MESH_TILES) {
+        const unsigned slot=tiles;
+        draw->tile_addr[tiles]=water_tex;
+        tile_address[tiles++]=water_tex;
+        for(unsigned row=0;row<32;row++)
+            memcpy(draw->texels[slot]+32u*row,ds+water_tex+256u*row,32u);
+        draw->water_tile_slot=(int)slot;
     }
     if(count) memcpy(draw->fade,ds+0x00362A54u,sizeof draw->fade);
     draw->tiles=tiles;

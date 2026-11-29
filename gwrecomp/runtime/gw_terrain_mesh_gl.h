@@ -94,7 +94,7 @@ fail:
     return 0;
 }
 
-static int terrain_gl_render(const gw_terrain_mesh_draw *draw,int geometric_depth) {
+static int terrain_gl_render(const gw_terrain_mesh_draw *draw,int geometric_depth,int depth_only) {
     if(!draw || !draw->count || !terrain_gl_init()) return 0;
     enum { atlas_w=GW_MESH_ATLAS_W, atlas_cols=GW_MESH_ATLAS_COLS };
     static uint8_t atlas[atlas_w*544];
@@ -112,7 +112,7 @@ static int terrain_gl_render(const gw_terrain_mesh_draw *draw,int geometric_dept
         g_gl_mesh.tiles_ready=1;
     }
     g_bloom.UseProgram(g_gl_mesh.program);
-    g_bloom.Uniform1f(g_gl_mesh.u_geometric,0.0f);
+    g_bloom.Uniform1f(g_gl_mesh.u_geometric,depth_only?1.0f:0.0f);
     g_bloom.ActiveTexture(GL_TEXTURE0);
     g_bloom.BindTexture(GL_TEXTURE_2D,g_gl_mesh.tiles);
     g_bloom.Uniform1i(g_gl_mesh.u_tiles,0);
@@ -138,7 +138,12 @@ static int terrain_gl_render(const gw_terrain_mesh_draw *draw,int geometric_dept
     g_gl_mesh.DepthMask(GL_TRUE);
     g_gl_mesh.ClearDepth(1.0);
     g_bloom.ClearColor(0.0f,0.0f,0.0f,1.0f);
-    g_bloom.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    if(depth_only) {
+        g_gl_mesh.ColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
+        g_bloom.Clear(GL_DEPTH_BUFFER_BIT);
+    } else {
+        g_bloom.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    }
     g_bloom.BindBuffer(GL_ARRAY_BUFFER,g_gl_mesh.vbo);
     g_bloom.BufferData(GL_ARRAY_BUFFER,draw->count*sizeof draw->vertex[0],draw->vertex,GL_STREAM_DRAW);
     g_bloom.BindBuffer(GL_ELEMENT_ARRAY_BUFFER,g_gl_mesh.ibo);
@@ -146,17 +151,24 @@ static int terrain_gl_render(const gw_terrain_mesh_draw *draw,int geometric_dept
     g_bloom.VertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,stride,(const void *)offsetof(gw_terrain_mesh_vertex,x));
     g_bloom.VertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,stride,(const void *)offsetof(gw_terrain_mesh_vertex,u));
     g_bloom.VertexAttribPointer(2,2,GL_FLOAT,GL_FALSE,stride,(const void *)offsetof(gw_terrain_mesh_vertex,tile));
-    g_gl_mesh.DrawElements(GL_TRIANGLES,(GLsizei)draw->count,GL_UNSIGNED_SHORT,0);
-    if(geometric_depth) {
-        /* Keep indexed terrain material precedence from its original draw.
-           Build scene depth separately from the same world geometry. */
-        g_gl_mesh.ColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
-        g_bloom.Clear(GL_DEPTH_BUFFER_BIT);
-        g_bloom.Uniform1f(g_gl_mesh.u_geometric,1.0f);
+    if(depth_only) {
         g_bloom.EnableVertexAttribArray(3);
         g_bloom.VertexAttribPointer(3,3,GL_FLOAT,GL_FALSE,stride,(const void *)offsetof(gw_terrain_mesh_vertex,wx));
         g_gl_mesh.DrawElements(GL_TRIANGLES,(GLsizei)draw->count,GL_UNSIGNED_SHORT,0);
         g_bloom.DisableVertexAttribArray(3);
+    } else {
+        g_gl_mesh.DrawElements(GL_TRIANGLES,(GLsizei)draw->count,GL_UNSIGNED_SHORT,0);
+        if(geometric_depth) {
+            /* Keep indexed terrain material precedence from its original draw.
+               Build scene depth separately from the same world geometry. */
+            g_gl_mesh.ColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
+            g_bloom.Clear(GL_DEPTH_BUFFER_BIT);
+            g_bloom.Uniform1f(g_gl_mesh.u_geometric,1.0f);
+            g_bloom.EnableVertexAttribArray(3);
+            g_bloom.VertexAttribPointer(3,3,GL_FLOAT,GL_FALSE,stride,(const void *)offsetof(gw_terrain_mesh_vertex,wx));
+            g_gl_mesh.DrawElements(GL_TRIANGLES,(GLsizei)draw->count,GL_UNSIGNED_SHORT,0);
+            g_bloom.DisableVertexAttribArray(3);
+        }
     }
     g_bloom.BindBuffer(GL_ELEMENT_ARRAY_BUFFER,0);
     g_gl_mesh.PopAttrib();

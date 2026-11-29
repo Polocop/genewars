@@ -26,20 +26,22 @@ static void bloom_draw_quad(float x0,float y0,float x1,float y1,float u0,float v
                             float su0,float sv0,float su1,float sv1);
 
 static struct {
-    int failed,ready,scale,w,h,biome,nrm_ok,hs_last;
-    GLuint prog_lit,prog_sh,prog_bump;
+    int failed,ready,scale,w,h,biome,nrm_ok,hs_last,exp_ok;
+    GLuint prog_lit,prog_sh,prog_bump,prog_water;
     GLuint lit[3],fbo,depth_rb;
     GLuint reflection[3],reflect_fbo,reflect_depth;
     int reflected[3],reflect_failed;
     double last_reflect_ms,last_sh_bump_ms;
     int sh_vc,sh_vr,sh_hs,sh_valid;
     uint32_t bump_tiles_n,bump_tile_addr[259]; int bump_valid;
-    GLint l_reflect,l_ring,l_ring_off,l_wet,l_shoff;
-    GLuint ao_tex,sh_tex,sh_fbo,sh_rb,nrm_tex,bump_tex,bump_fbo,grid_vbo,grid_ibo;
+    GLint l_reflect,l_ring,l_ring_off,l_wet,l_shoff,l_explore,l_sea_px;
+    GLuint ao_tex,sh_tex,sh_fbo,sh_rb,nrm_tex,bump_tex,bump_fbo,grid_vbo,grid_ibo,explore_tex,hmap_tex,water_vbo;
     int lview[3][2],lhave[3];            /* per canvas layer: display origin (mod 128) and whether it holds a lit frame */
     GLint l_ao,l_tiles,l_fade,l_lut,l_kind,l_nrm,l_sh,l_bump,l_view,l_lx,l_ly,l_lz,l_zs,l_sun,l_sunc,l_sky,l_gnd,l_shon,l_wton,l_mix;
     GLint s_lx,s_ly,s_lz,s_zs;
     GLint l_plp,l_plc,l_pln,l_hd,l_hdmap,l_hdon,l_hdsz,l_hdm,l_aos,l_wtint;
+    GLint w_tiles,w_lut,w_nrm,w_sh,w_hmap,w_explore,w_view,w_lx,w_ly,w_lz,w_zs,w_sea_px,w_wtile;
+    GLint w_sun,w_sunc,w_sky,w_gnd,w_shon,w_shoff,w_wtint,w_plp,w_plc,w_pln;
     float aos,wtint[3],expo,shfloor,knorm;   /* biome: valley AO, liquid tint, exposure, shadow floor, brightness hold */
     GLint l_expo,l_shfloor,l_knorm;
     /* terrain_3d_lights: this game frame's point lights, world space relative to the display origin (xyz, radius in
@@ -50,6 +52,7 @@ static struct {
     float lx[4],ly[4],lz[4];
     float sun[3],sunc[3],sky[3],gnd[3];
     int16_t last_h[128u*128u];
+    uint8_t last_exp[128u*128u];
     void (APIENTRYP Uniform3f)(GLint,GLfloat,GLfloat,GLfloat);
     void (APIENTRYP Uniform4f)(GLint,GLfloat,GLfloat,GLfloat,GLfloat);
 } g_t3;
@@ -109,12 +112,15 @@ static void tl_biome(int bi) {
     gw_flag_trace("TRACE terrain_3d biome preset %d exposure %.2f%c",bi,(double)g_t3.expo,10);
 }
 
-static GLuint tl_tex(int w,int h,GLenum filter,GLenum wrap) {
+static GLuint tl_tex_fmt(int w,int h,GLenum ifmt,GLenum fmt,GLenum filter,GLenum wrap) {
     GLuint t=0; g_bloom.GenTextures(1,&t); g_bloom.BindTexture(GL_TEXTURE_2D,t);
     g_bloom.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,(GLint)filter); g_bloom.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,(GLint)filter);
     g_bloom.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,(GLint)wrap); g_bloom.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,(GLint)wrap);
-    g_bloom.TexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    g_bloom.TexImage2D(GL_TEXTURE_2D,0,(GLint)ifmt,w,h,0,fmt,GL_UNSIGNED_BYTE,NULL);
     return t;
+}
+static GLuint tl_tex(int w,int h,GLenum filter,GLenum wrap) {
+    return tl_tex_fmt(w,h,GL_RGBA8,GL_RGBA,filter,wrap);
 }
 
 #define TL_GLSL_COMMON \
@@ -133,23 +139,28 @@ static int tl_init(void) {
     static const char *vs_lit=
         "#version 120\n"
         "attribute vec3 a_pos; attribute vec3 a_uv; attribute vec2 a_suv; attribute vec3 a_world;\n"
-        "uniform float u_zs,u_reflect;\n"
+        "uniform float u_zs,u_reflect,u_sea_px;\n"
         "varying vec3 v_material; varying vec2 v_tile_mode; varying vec3 v_world; varying vec2 v_canvas;\n"
         "void main(){\n"
         /* the layer texture covers canvas x 128..1151; the same half-pixel sample centre as the index pass */
         "  vec3 p=a_pos; v_canvas=a_pos.xy+0.5;\n"
-        "  p.y+=u_reflect*2.0*(a_world.z-22.0); if(u_reflect>0.5) p.z=-dot(a_world,vec3(0.004,0.004,0.00025))+0.0005*(a_world.z-22.0);\n"
+        "  if(u_reflect>0.5){\n"
+        "    p.y+=2.0*(a_world.z-u_sea_px);\n"
+        "    p.z=-dot(a_world,vec3(0.004,0.004,0.00025))+0.0005*(a_world.z-u_sea_px);\n"
+        "  } else {\n"
+        "    p.z=-dot(a_world,vec3(0.004,0.004,0.00025))-(a_suv.y>5.5?0.00002:0.0);\n"
+        "  }\n"
         "  gl_Position=vec4(((p.x+0.5)-128.0)*2.0/1024.0-1.0,(p.y+0.5)*2.0/640.0-1.0,p.z,1.0);\n"
         "  v_material=a_uv; v_tile_mode=a_suv; v_world=vec3(a_world.xy,a_world.z*u_zs);\n"
         "}\n";
     static const char *fs_lit= TL_GLSL_COMMON
-        "uniform sampler2D u_tiles,u_fade,u_lut,u_kind,u_nrm,u_sh,u_bump,u_ao;\n"
+        "uniform sampler2D u_tiles,u_fade,u_lut,u_kind,u_nrm,u_sh,u_bump,u_ao,u_explore;\n"
         "uniform vec2 u_view; uniform vec4 u_lx,u_ly,u_lz;\n"
-        "uniform vec3 u_sun,u_sunc,u_sky,u_gnd; uniform float u_shon,u_wton,u_mix,u_zs;\n"
+        "uniform vec3 u_sun,u_sunc,u_sky,u_gnd; uniform float u_shon,u_wton,u_mix,u_zs,u_sea_px;\n"
         "uniform vec4 u_pt_light_pos_rad[16]; uniform vec4 u_pt_light_col_int[16]; uniform int u_pt_light_count;\n"
         "uniform sampler2D u_hd,u_hdmap; uniform float u_hdon,u_hdm; uniform vec2 u_hdsz;\n"
         "uniform float u_aos,u_expo,u_shfloor,u_knorm; uniform vec3 u_wtint;\n"
-        "uniform float u_reflect,u_wet; uniform sampler2D u_reflect_ring; uniform vec2 u_ring_off,u_sh_off;\n"
+        "uniform float u_reflect,u_wet; uniform vec2 u_sh_off;\n"
         "varying vec3 v_material; varying vec2 v_tile_mode; varying vec3 v_world; varying vec2 v_canvas;\n"
         "float shdec(vec2 uv){ vec4 t=texture2D(u_sh,uv); return t.r+t.g/255.0; }\n"
         "float hh(vec2 q){ vec3 p3=fract(vec3(q.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }\n"
@@ -162,6 +173,9 @@ static int tl_init(void) {
         "  float i2=raw; if(v_tile_mode.y>0.5) i2=floor(texture2D(u_fade,(vec2(raw,shade)+0.5)/vec2(256.0,64.0)).r*255.0+0.5);\n"
         "  return i2; }\n"
         "void main(){\n"
+        "  vec2 W=v_world.xy+u_view;\n"
+        "  float ex=texture2D(u_explore,(W+0.5)/128.0).r;\n"
+        "  if(ex<0.02){ if(u_reflect>0.5) discard; gl_FragColor=vec4(0.0,0.0,0.0,0.0); return; }\n"
         "  float tile=floor(v_tile_mode.x+0.5);\n"
         "  vec2 base=vec2(mod(tile,16.0),floor(tile/16.0))*32.0;\n"
         "  vec2 tp=clamp(floor(v_material.xy),0.0,31.0);\n"
@@ -191,7 +205,6 @@ static int tl_init(void) {
         "    }\n"
         "  }\n"
         "  float kind=floor(texture2D(u_kind,vec2((idx+0.5)/256.0,0.5)).r*255.0+0.5);\n"
-        "  vec2 W=v_world.xy+u_view;\n"
         "  vec4 nt=texture2D(u_nrm,(W+0.5)/128.0);\n"
         "  float ao=clamp(1.0-(1.0-texture2D(u_ao,(W+0.5)/128.0).r)*u_aos,0.25,1.0);\n"
         "  vec3 N=normalize(nt.xyz*2.0-1.0);\n"
@@ -203,8 +216,7 @@ static int tl_init(void) {
         "  float im=inversesqrt(max(max(dot(T,T),dot(B,B)),1e-12));\n"
         "  float water=(u_wton>0.5 && kind==1.0)?1.0:0.0;\n"
         "  if(u_reflect>0.5){\n"
-        "    vec2 rp=vec2(128.0+mod(v_canvas.x-256.0+u_ring_off.x,1024.0),mod(v_canvas.y+u_ring_off.y,640.0));\n"
-        "    if(kind==1.0 || v_world.z<22.0*u_zs || v_canvas.x<128.0 || texture2D(u_reflect_ring,rp/vec2(1152.0,640.0)).r<0.002) discard;\n"
+        "    if(kind==1.0 || v_world.z<u_sea_px*u_zs || v_canvas.x<128.0 || ex<0.08) discard;\n"
         "    vec3 refl_alb=lut(u_lut,idx);\n"
         "    float ndl_r=max(dot(N,u_sun),0.0);\n"
         "    vec3 hemi_r=mix(u_gnd,u_sky,N.z*0.5+0.5);\n"
@@ -257,23 +269,101 @@ static int tl_init(void) {
         "    col*=pow(clamp((L2+0.01)/(L3+0.01),0.5,2.5),u_knorm); }\n"
         "  col=mix(col,0.8+0.2*(1.0-exp(-(col-0.8)/0.2)),step(0.8,col));\n"
         "  float a=1.0;\n"
+        "  float hpx=v_world.z/u_zs;\n"
         "  if(water>0.5){\n"
-        "    float hpx=v_world.z/u_zs;\n"
-        "    float dep=clamp(1.0-hpx/22.0,0.0,1.0)*0.55+0.45*nt.a;\n"
-        "    dep=clamp(dep+(vn(W*2.5,320.0)-0.5)*0.30+(vn(W*7.0,896.0)-0.5)*0.12,0.0,1.0);\n"
-        "    vec3 shallow=alb*vec3(0.90,1.08,1.04)+vec3(0.00,0.045,0.045);\n"
-        "    vec3 deep=alb*vec3(0.30,0.40,0.60);\n"
-        "    col=mix(shallow,deep,smoothstep(0.0,1.0,dep))*mix(0.55,1.0,sh)*u_wtint;\n"
-        "    a=0.1+0.4*dep;\n"
-        "    col+=(alb*0.55+vec3(0.06,0.08,0.09))*pl+pls*0.45;\n"
+        "    if(hpx<u_sea_px){\n"
+        "      col=alb*vec3(0.42,0.56,0.68)*mix(0.55,1.0,sh)*u_wtint;\n"
+        "      a=1.0;\n"
+        "    } else {\n"
+        "      float dep=clamp(1.0-hpx/22.0,0.0,1.0)*0.40+0.30*nt.a;\n"
+        "      dep=clamp(dep+(vn(W*2.5,320.0)-0.5)*0.22+(vn(W*7.0,896.0)-0.5)*0.08,0.0,0.45);\n"
+        "      vec3 shallow=alb*vec3(0.90,1.08,1.04)+vec3(0.00,0.045,0.045);\n"
+        "      vec3 deep=alb*vec3(0.30,0.40,0.60);\n"
+        "      col=mix(shallow,deep,smoothstep(0.0,1.0,dep))*mix(0.55,1.0,sh)*u_wtint;\n"
+        "      a=0.1+0.4*dep;\n"
+        "      col+=(alb*0.55+vec3(0.06,0.08,0.09))*pl+pls*0.45;\n"
+        "    }\n"
         "  } else if(u_wton>0.5 && kind==2.0) a=0.75;\n"
         "  else if(u_wet>0.5){\n"
-        "    float h=v_world.z/u_zs-22.0;\n"
+        "    float h=hpx-u_sea_px;\n"
         "    float wet=step(0.0,h)*(1.0-smoothstep(0.5,7.5,h))*smoothstep(0.06,0.40,nt.a);\n"
         "    vec3 hh=normalize(u_sun+vec3(0.6124,0.6124,0.5));\n"
         "    col=col*(1.0-0.18*wet)+0.09*u_sunc*wet*pow(max(dot(Nm,hh),0.0),32.0);\n"
         "  }\n"
-        "  gl_FragColor=vec4(clamp(col,0.0,1.0),a);\n"
+        "  float en=vn(W*3.0,384.0)*0.6+vn(W*11.0,1408.0)*0.4;\n"
+        "  float fog=smoothstep(0.04+0.14*(en-0.5),0.42,ex);\n"
+        "  if(fog<0.004){ gl_FragColor=vec4(0.0,0.0,0.0,0.0); return; }\n"
+        "  gl_FragColor=vec4(clamp(col*fog,0.0,1.0),a);\n"
+        "}\n";
+    /* Real 3D water surface plane at sea_level intersecting MapHeight seabed by Z-buffer */
+    static const char *vs_water=
+        "#version 120\n"
+        "attribute vec3 a_pos; attribute vec2 a_uv;\n"
+        "uniform float u_sea_px,u_zs;\n"
+        "varying vec3 v_world;\n"
+        "void main(){\n"
+        "  gl_Position=vec4(((a_pos.x+0.5)-128.0)*2.0/1024.0-1.0,(a_pos.y+0.5)*2.0/640.0-1.0,a_pos.z,1.0);\n"
+        "  v_world=vec3(a_uv,u_sea_px*u_zs);\n"
+        "}\n";
+    static const char *fs_water= TL_GLSL_COMMON
+        "uniform sampler2D u_tiles,u_lut,u_nrm,u_sh,u_hmap,u_explore;\n"
+        "uniform vec2 u_view,u_sh_off; uniform vec4 u_lx,u_ly,u_lz;\n"
+        "uniform float u_zs,u_sea_px,u_wtile,u_shon;\n"
+        "uniform vec3 u_sun,u_sunc,u_sky,u_gnd,u_wtint;\n"
+        "uniform vec4 u_pt_light_pos_rad[16]; uniform vec4 u_pt_light_col_int[16]; uniform int u_pt_light_count;\n"
+        "varying vec3 v_world;\n"
+        "float shdec(vec2 uv){ vec4 t=texture2D(u_sh,uv); return t.r+t.g/255.0; }\n"
+        "float hh(vec2 q){ vec3 p3=fract(vec3(q.xyx)*0.1031); p3+=dot(p3,p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }\n"
+        "float vn(vec2 p,float P){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);\n"
+        "  float a=hh(mod(i,P)), b=hh(mod(i+vec2(1.0,0.0),P)), c=hh(mod(i+vec2(0.0,1.0),P)), d=hh(mod(i+vec2(1.0,1.0),P));\n"
+        "  return mix(mix(a,b,f.x),mix(c,d,f.x),f.y); }\n"
+        "void main(){\n"
+        "  vec2 W=v_world.xy+u_view;\n"
+        "  float ex=texture2D(u_explore,(W+0.5)/128.0).r;\n"
+        "  if(ex<0.02){ gl_FragColor=vec4(0.0,0.0,0.0,0.0); return; }\n"
+        "  float en=vn(W*3.0,384.0)*0.6+vn(W*11.0,1408.0)*0.4;\n"
+        "  float fog=smoothstep(0.04+0.14*(en-0.5),0.42,ex);\n"
+        "  if(fog<0.004){ gl_FragColor=vec4(0.0,0.0,0.0,0.0); return; }\n"
+        "  vec3 alb=vec3(0.10,0.34,0.58);\n"
+        "  if(u_wtile>=0.0){\n"
+        "    float tile=floor(u_wtile+0.5);\n"
+        "    vec2 base=vec2(mod(tile,16.0),floor(tile/16.0))*32.0;\n"
+        "    vec2 tp=clamp(floor(fract(W)*32.0),0.0,31.0);\n"
+        "    float idx=rd8(u_tiles,base+tp,vec2(512.0,544.0));\n"
+        "    alb=lut(u_lut,idx);\n"
+        "  }\n"
+        "  vec4 nt=texture2D(u_nrm,(W+0.5)/128.0);\n"
+        "  float seabed=texture2D(u_hmap,(W+0.5)/128.0).r*255.0;\n"
+        "  float hdep=clamp((u_sea_px-seabed)/max(u_sea_px,1.0),0.0,1.0);\n"
+        "  float dep=clamp(0.18+hdep*0.42+0.35*nt.a+(vn(W*2.5,320.0)-0.5)*0.22+(vn(W*7.0,896.0)-0.5)*0.08,0.0,1.0);\n"
+        "  float sh=1.0;\n"
+        "  if(u_shon>0.5){\n"
+        "    vec4 P=vec4(v_world+vec3(u_sh_off,0.0)+vec3(0.0,0.0,0.06),1.0);\n"
+        "    vec3 l=vec3(dot(u_lx,P),dot(u_ly,P),dot(u_lz,P))*0.5+0.5;\n"
+        "    float d=l.z-0.0022, s=0.0;\n"
+        "    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) s+=(shdec(l.xy+vec2(float(i),float(j))*(1.2/1024.0))<d)?0.0:1.0;\n"
+        "    sh=(l.x>0.0 && l.x<1.0 && l.y>0.0 && l.y<1.0)?s/9.0:1.0;\n"
+        "  }\n"
+        "  vec3 V=vec3(0.6124,0.6124,0.5), Nm=vec3(0.0,0.0,1.0);\n"
+        "  vec3 pl=vec3(0.0), pls=vec3(0.0);\n"
+        "  if(u_pt_light_count>0){\n"
+        "  for(int i=0;i<16;i++){\n"
+        "    if(i>=u_pt_light_count) break;\n"
+        "    vec4 pr=u_pt_light_pos_rad[i]; vec3 Lv=pr.xyz-v_world; Lv.xy=mod(Lv.xy+64.0,128.0)-64.0;\n"
+        "    float d=length(Lv); if(d>=pr.w) continue;\n"
+        "    vec3 Ld=Lv/max(d,1e-3); float at=1.0-d/pr.w; at*=at;\n"
+        "    vec3 lc=u_pt_light_col_int[i].rgb*(u_pt_light_col_int[i].w*at);\n"
+        "    pl+=lc*(max(dot(Nm,Ld),0.0)*0.85+0.15);\n"
+        "    pls+=lc*pow(max(dot(Nm,normalize(Ld+V)),0.0),24.0);\n"
+        "  }\n"
+        "  }\n"
+        "  pl=pl/(1.0+0.45*pl);\n"
+        "  vec3 shallow=alb*vec3(0.90,1.08,1.04)+vec3(0.00,0.045,0.045);\n"
+        "  vec3 deep=alb*vec3(0.30,0.40,0.60);\n"
+        "  vec3 col=mix(shallow,deep,smoothstep(0.0,1.0,dep))*mix(0.55,1.0,sh)*u_wtint;\n"
+        "  col+=(alb*0.55+vec3(0.06,0.08,0.09))*pl+pls*0.45;\n"
+        "  float a=0.1+0.4*dep;\n"
+        "  gl_FragColor=vec4(clamp(col*fog,0.0,1.0),a);\n"
         "}\n";
     static const char *vs_sh=
         "#version 120\n attribute vec3 a_pos; uniform vec4 u_lx,u_ly,u_lz; uniform float u_zs; varying float v_d;\n"
@@ -295,7 +385,8 @@ static int tl_init(void) {
     g_t3.prog_lit=tl_link(vs_lit,fs_lit);
     g_t3.prog_sh=tl_link(vs_sh,fs_sh);
     g_t3.prog_bump=tl_link(vs_q,fs_bump);
-    if(!g_t3.prog_lit || !g_t3.prog_sh || !g_t3.prog_bump) goto fail;
+    g_t3.prog_water=tl_link(vs_water,fs_water);
+    if(!g_t3.prog_lit || !g_t3.prog_sh || !g_t3.prog_bump || !g_t3.prog_water) goto fail;
     #define TLU(prog,var,name) g_t3.var=g_bloom.GetUniformLocation(g_t3.prog,name)
     TLU(prog_lit,l_tiles,"u_tiles"); TLU(prog_lit,l_fade,"u_fade"); TLU(prog_lit,l_lut,"u_lut"); TLU(prog_lit,l_kind,"u_kind");
     TLU(prog_lit,l_nrm,"u_nrm"); TLU(prog_lit,l_sh,"u_sh"); TLU(prog_lit,l_bump,"u_bump"); TLU(prog_lit,l_view,"u_view");
@@ -303,12 +394,18 @@ static int tl_init(void) {
     TLU(prog_lit,l_sun,"u_sun"); TLU(prog_lit,l_sunc,"u_sunc"); TLU(prog_lit,l_sky,"u_sky"); TLU(prog_lit,l_gnd,"u_gnd");
     TLU(prog_lit,l_shon,"u_shon"); TLU(prog_lit,l_wton,"u_wton"); TLU(prog_lit,l_mix,"u_mix"); TLU(prog_lit,l_ao,"u_ao");
     TLU(prog_lit,l_reflect,"u_reflect"); TLU(prog_lit,l_wet,"u_wet");
-    TLU(prog_lit,l_ring,"u_reflect_ring"); TLU(prog_lit,l_ring_off,"u_ring_off"); TLU(prog_lit,l_shoff,"u_sh_off");
+    TLU(prog_lit,l_explore,"u_explore"); TLU(prog_lit,l_sea_px,"u_sea_px"); TLU(prog_lit,l_shoff,"u_sh_off");
     TLU(prog_lit,l_plp,"u_pt_light_pos_rad"); TLU(prog_lit,l_plc,"u_pt_light_col_int"); TLU(prog_lit,l_pln,"u_pt_light_count");
     TLU(prog_lit,l_hd,"u_hd"); TLU(prog_lit,l_hdmap,"u_hdmap"); TLU(prog_lit,l_hdon,"u_hdon"); TLU(prog_lit,l_hdsz,"u_hdsz"); TLU(prog_lit,l_hdm,"u_hdm");
     TLU(prog_lit,l_aos,"u_aos"); TLU(prog_lit,l_expo,"u_expo"); TLU(prog_lit,l_shfloor,"u_shfloor"); TLU(prog_lit,l_knorm,"u_knorm"); TLU(prog_lit,l_wtint,"u_wtint");
     TLU(prog_sh,s_lx,"u_lx"); TLU(prog_sh,s_ly,"u_ly"); TLU(prog_sh,s_lz,"u_lz"); TLU(prog_sh,s_zs,"u_zs");
     TLU(prog_bump,b_tiles,"u_tiles"); TLU(prog_bump,b_lut,"u_lut");
+    TLU(prog_water,w_tiles,"u_tiles"); TLU(prog_water,w_lut,"u_lut"); TLU(prog_water,w_nrm,"u_nrm"); TLU(prog_water,w_sh,"u_sh");
+    TLU(prog_water,w_hmap,"u_hmap"); TLU(prog_water,w_explore,"u_explore"); TLU(prog_water,w_view,"u_view");
+    TLU(prog_water,w_lx,"u_lx"); TLU(prog_water,w_ly,"u_ly"); TLU(prog_water,w_lz,"u_lz"); TLU(prog_water,w_zs,"u_zs");
+    TLU(prog_water,w_sea_px,"u_sea_px"); TLU(prog_water,w_wtile,"u_wtile"); TLU(prog_water,w_shon,"u_shon"); TLU(prog_water,w_shoff,"u_sh_off");
+    TLU(prog_water,w_sun,"u_sun"); TLU(prog_water,w_sunc,"u_sunc"); TLU(prog_water,w_sky,"u_sky"); TLU(prog_water,w_gnd,"u_gnd"); TLU(prog_water,w_wtint,"u_wtint");
+    TLU(prog_water,w_plp,"u_pt_light_pos_rad"); TLU(prog_water,w_plc,"u_pt_light_col_int"); TLU(prog_water,w_pln,"u_pt_light_count");
     #undef TLU
     }
     /* shadow map: packed 16-bit depth in RG, nearest */
@@ -322,9 +419,12 @@ static int tl_init(void) {
     g_gl_mesh.BindRenderbuffer(GL_RENDERBUFFER,0);
     g_gl_mesh.FramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,g_t3.sh_rb);
     if(g_bloom.CheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) goto fail;
-    /* normals + sea depth of the planet grid, bilinear, wrapping */
+    /* normals + sea depth, AO, seabed height, and fog-of-war explored mask of the 128x128 planet grid */
     g_t3.nrm_tex=tl_tex(128,128,GL_LINEAR,GL_REPEAT);
     g_t3.ao_tex=tl_tex(128,128,GL_LINEAR,GL_REPEAT);
+    g_t3.hmap_tex=tl_tex_fmt(128,128,GL_R8,GL_RED,GL_LINEAR,GL_REPEAT);
+    g_t3.explore_tex=tl_tex_fmt(128,128,GL_R8,GL_RED,GL_LINEAR,GL_REPEAT);
+    g_bloom.GenBuffers(1,&g_t3.water_vbo);
     /* bump atlas (same layout as the tile atlas), bilinear inside a tile */
     g_t3.bump_tex=tl_tex(512,544,GL_LINEAR,GL_CLAMP_TO_EDGE);
     g_bloom.GenFramebuffers(1,&g_t3.bump_fbo);
@@ -458,8 +558,19 @@ static void tl_planet(const gw_terrain_mesh_draw *d) {
         const float dep=dd>=5u?1.0f:(float)dd/5.0f;
         o[3]=(uint8_t)(dep*255.0f+0.5f);
     }
+    g_bloom.PixelStorei(GL_UNPACK_ALIGNMENT,1);
+    g_bloom.PixelStorei(GL_UNPACK_ROW_LENGTH,0);
     g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.nrm_tex);
     g_bloom.TexSubImage2D(GL_TEXTURE_2D,0,0,0,128,128,GL_RGBA,GL_UNSIGNED_BYTE,px);
+    /* seabed / terrain height map in pixels for real 3D water depth */
+    static uint8_t hpx_buf[128u*128u];
+    for(int r=0;r<128;r++) for(int c=0;c<128;c++) {
+        int h=tl_hpx(d,c,r); if(h<0) h=0;
+        if(h>255) h=255;
+        hpx_buf[(size_t)r*128u+(size_t)c]=(uint8_t)h;
+    }
+    g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.hmap_tex);
+    g_bloom.TexSubImage2D(GL_TEXTURE_2D,0,0,0,128,128,GL_RED,GL_UNSIGNED_BYTE,hpx_buf);
     /* cavity / valley AO: how far the surrounding terrain (rings of radius 1, 2 and 3 cells) rises above the cell */
     static uint8_t aopx[128u*128u*4u];
     for(int r=0;r<128;r++) for(int c=0;c<128;c++) {
@@ -478,6 +589,22 @@ static void tl_planet(const gw_terrain_mesh_draw *d) {
     g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.ao_tex);
     g_bloom.TexSubImage2D(GL_TEXTURE_2D,0,0,0,128,128,GL_RGBA,GL_UNSIGNED_BYTE,aopx);
     g_t3.nrm_ok=1; g_t3.sh_valid=0;
+}
+
+/* Lightweight 16 KiB fog-of-war mask upload from guest Map[cell+12]; NEVER invalidates terrain/shadows/AO */
+static void tl_explore(const gw_terrain_mesh_draw *d) {
+    if(g_t3.exp_ok && !memcmp(g_t3.last_exp,d->planet_exp,sizeof g_t3.last_exp)) return;
+    memcpy(g_t3.last_exp,d->planet_exp,sizeof g_t3.last_exp);
+    static uint8_t ex[128u*128u];
+    for(unsigned i=0;i<128u*128u;i++) {
+        const unsigned e=d->planet_exp[i];
+        ex[i]=(uint8_t)(!e?0u:(e>=63u?255u:(e*255u+31u)/63u));
+    }
+    g_bloom.PixelStorei(GL_UNPACK_ALIGNMENT,1);
+    g_bloom.PixelStorei(GL_UNPACK_ROW_LENGTH,0);
+    g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.explore_tex);
+    g_bloom.TexSubImage2D(GL_TEXTURE_2D,0,0,0,128,128,GL_RED,GL_UNSIGNED_BYTE,ex);
+    g_t3.exp_ok=1;
 }
 
 /* the shadow casters around a coarse 16-cell snapped origin (never rebuilt by fog of war or small camera steps) */
@@ -690,9 +817,11 @@ static int tl_render(const gw_terrain_mesh_draw *d,int scale) {
     g_gl_mesh.PushAttrib(GL_DEPTH_BUFFER_BIT|GL_ENABLE_BIT|GL_VIEWPORT_BIT);
     g_bloom.Disable(GL_CULL_FACE); g_bloom.Disable(GL_DITHER); g_bloom.Disable(GL_BLEND); g_bloom.Disable(GL_SCISSOR_TEST);
     g_bloom.Enable(GL_DEPTH_TEST);
-    g_gl_mesh.DepthFunc(GL_LESS); g_gl_mesh.DepthMask(GL_TRUE); g_gl_mesh.ClearDepth(1.0);
+    g_gl_mesh.DepthFunc(GL_LEQUAL); g_gl_mesh.DepthMask(GL_TRUE); g_gl_mesh.ClearDepth(1.0);
     const uint64_t sb_t0=SDL_GetPerformanceCounter();
     tl_planet(d);
+    tl_explore(d);
+    const float sea_px=1.5f*(float)(d->height_scale>0?d->height_scale:2);
     const int shadows=g_ini_terrain_3d_shadows!=0;
     const int vc0=d->view_col&127,vr0=d->view_row&127;
     const int svc=vc0&~15,svr=vr0&~15;
@@ -735,6 +864,7 @@ static int tl_render(const gw_terrain_mesh_draw *d,int scale) {
     g_bloom.ActiveTexture(GL_TEXTURE5); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.sh_tex); g_bloom.Uniform1i(g_t3.l_sh,5);
     g_bloom.ActiveTexture(GL_TEXTURE6); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.bump_tex); g_bloom.Uniform1i(g_t3.l_bump,6);
     g_bloom.ActiveTexture(GL_TEXTURE7); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.ao_tex); g_bloom.Uniform1i(g_t3.l_ao,7);
+    g_bloom.ActiveTexture(GL_TEXTURE10); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.explore_tex); g_bloom.Uniform1i(g_t3.l_explore,10);
     g_bloom.ActiveTexture(GL_TEXTURE0);
     const int vc=d->view_col&127,vr=d->view_row&127;
     g_bloom.Uniform2f(g_t3.l_view,(float)vc,(float)vr);
@@ -745,6 +875,7 @@ static int tl_render(const gw_terrain_mesh_draw *d,int scale) {
     g_t3.Uniform4f(g_t3.l_ly,g_t3.ly[0],g_t3.ly[1],g_t3.ly[2],g_t3.ly[3]);
     g_t3.Uniform4f(g_t3.l_lz,g_t3.lz[0],g_t3.lz[1],g_t3.lz[2],g_t3.lz[3]);
     g_bloom.Uniform1f(g_t3.l_zs,TL_ZS);
+    g_bloom.Uniform1f(g_t3.l_sea_px,sea_px);
     g_t3.Uniform3f(g_t3.l_sun,g_t3.sun[0],g_t3.sun[1],g_t3.sun[2]);
     g_t3.Uniform3f(g_t3.l_sunc,g_t3.sunc[0],g_t3.sunc[1],g_t3.sunc[2]);
     g_t3.Uniform3f(g_t3.l_sky,g_t3.sky[0],g_t3.sky[1],g_t3.sky[2]);
@@ -754,7 +885,8 @@ static int tl_render(const gw_terrain_mesh_draw *d,int scale) {
     g_bloom.Uniform1f(g_t3.l_reflect,0.0f);
     g_bloom.Uniform1f(g_t3.l_wet,g_ini_terrain_3d_water_reflections?1.0f:0.0f);
     g_bloom.Uniform1f(g_t3.l_mix,0.90f);
-    g_bloom.Uniform1f(g_t3.l_aos,g_t3.aos); g_bloom.Uniform1f(g_t3.l_expo,g_t3.expo); g_bloom.Uniform1f(g_t3.l_shfloor,g_t3.shfloor); g_bloom.Uniform1f(g_t3.l_knorm,g_t3.knorm);
+    g_bloom.Uniform1f(g_t3.l_aos,g_ini_terrain_ao?g_t3.aos*(g_ini_terrain_ao_strength/0.40f):0.0f);
+    g_bloom.Uniform1f(g_t3.l_expo,g_t3.expo); g_bloom.Uniform1f(g_t3.l_shfloor,g_t3.shfloor); g_bloom.Uniform1f(g_t3.l_knorm,g_t3.knorm);
     g_t3.Uniform3f(g_t3.l_wtint,g_t3.wtint[0],g_t3.wtint[1],g_t3.wtint[2]);
     {   /* HD overrides */
         hd_service(d);
@@ -785,30 +917,99 @@ static int tl_render(const gw_terrain_mesh_draw *d,int scale) {
     int has_water=0;
     if(g_ini_terrain_3d_water && g_ini_terrain_3d_water_reflections) {
         for(unsigned vi=0;vi<d->count;vi+=3u) {
-            if(d->vertex[vi].wz<=TL_SEA_PX || d->vertex[vi+1u].wz<=TL_SEA_PX || d->vertex[vi+2u].wz<=TL_SEA_PX) {
+            if(d->vertex[vi].wz<=sea_px || d->vertex[vi+1u].wz<=sea_px || d->vertex[vi+2u].wz<=sea_px) {
                 has_water=1; break;
             }
         }
     }
-    if(has_water && g_gm.t_ring && tl_reflection_init()) {
+    if(has_water && tl_reflection_init()) {
         const uint64_t rt0=SDL_GetPerformanceCounter();
         g_bloom.BindFramebuffer(GL_FRAMEBUFFER,g_t3.reflect_fbo);
         g_bloom.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,g_t3.reflection[1],0);
         g_bloom.Viewport(0,0,TL_REFLECT_W,TL_REFLECT_H);
         g_bloom.ClearColor(0.0f,0.0f,0.0f,1.0f);
         g_bloom.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-        g_bloom.ActiveTexture(GL_TEXTURE10); g_bloom.BindTexture(GL_TEXTURE_2D,g_gm.t_ring);
-        g_bloom.Uniform1i(g_t3.l_ring,10);
-        g_bloom.Uniform2f(g_t3.l_ring_off,(float)g_gm.ring_x,(float)g_gm.ring_y);
         g_bloom.ActiveTexture(GL_TEXTURE0); g_bloom.BindTexture(GL_TEXTURE_2D,g_gl_mesh.tiles);
         g_bloom.Uniform1f(g_t3.l_reflect,1.0f);
         g_gl_mesh.DrawElements(GL_TRIANGLES,(GLsizei)d->count,GL_UNSIGNED_SHORT,0);
         g_bloom.Uniform1f(g_t3.l_reflect,0.0f);
         g_t3.reflected[1]=1;
         g_t3.last_reflect_ms=(double)(SDL_GetPerformanceCounter()-rt0)*1000.0/(double)SDL_GetPerformanceFrequency();
+        g_bloom.BindFramebuffer(GL_FRAMEBUFFER,g_t3.fbo);
+        g_bloom.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,g_t3.lit[1],0);
+        g_bloom.Viewport(0,0,g_t3.w,g_t3.h);
     }
     g_bloom.DisableVertexAttribArray(3);
     g_bloom.BindBuffer(GL_ELEMENT_ARRAY_BUFFER,0);
+    /* Pass 1B: real 3D water plane at sea_level intersecting MapHeight seabed */
+    if(g_ini_terrain_3d_water && g_t3.prog_water) {
+        enum { MAX_WCELLS=2400 };
+        static float wv[MAX_WCELLS*6*5];
+        int wn=0;
+        for(int dc=-2;dc<=42 && wn<MAX_WCELLS;dc++) for(int dr=-22;dr<=22 && wn<MAX_WCELLS;dr++) {
+            const int dd=dc-dr, ss=dc+dr;
+            if(dd<2 || dd>38 || ss<-4 || ss>46) continue;
+            const unsigned c00=((unsigned)(vr+dr)&127u)*128u+((unsigned)(vc+dc)&127u);
+            const unsigned c10=((unsigned)(vr+dr)&127u)*128u+((unsigned)(vc+dc+1)&127u);
+            const unsigned c01=((unsigned)(vr+dr+1)&127u)*128u+((unsigned)(vc+dc)&127u);
+            const unsigned c11=((unsigned)(vr+dr+1)&127u)*128u+((unsigned)(vc+dc+1)&127u);
+            const float h0=(float)tl_hpx(d,vc+dc,vr+dr), h1=(float)tl_hpx(d,vc+dc+1,vr+dr);
+            const float h2=(float)tl_hpx(d,vc+dc,vr+dr+1), h3=(float)tl_hpx(d,vc+dc+1,vr+dr+1);
+            const int any_w=d->planet_water[c00]||d->planet_water[c10]||d->planet_water[c01]||d->planet_water[c11];
+            if(!any_w || (!d->planet_water[c00] && h0>=sea_px && h1>=sea_px && h2>=sea_px && h3>=sea_px)) continue;
+            const float x0=(float)dc, x1=(float)(dc+1), y0=(float)dr, y1=(float)(dr+1);
+            const float sx00=32.0f*(x0-y0), sy00=16.0f*(x0+y0)-sea_px, sz00=-0.004f*(x0+y0)-0.00025f*sea_px-0.00005f;
+            const float sx10=32.0f*(x1-y0), sy10=16.0f*(x1+y0)-sea_px, sz10=-0.004f*(x1+y0)-0.00025f*sea_px-0.00005f;
+            const float sx01=32.0f*(x0-y1), sy01=16.0f*(x0+y1)-sea_px, sz01=-0.004f*(x0+y1)-0.00025f*sea_px-0.00005f;
+            const float sx11=32.0f*(x1-y1), sy11=16.0f*(x1+y1)-sea_px, sz11=-0.004f*(x1+y1)-0.00025f*sea_px-0.00005f;
+            float *p=wv+(size_t)wn*30u;
+            p[0]=sx00;p[1]=sy00;p[2]=sz00;p[3]=x0;p[4]=y0;
+            p[5]=sx11;p[6]=sy11;p[7]=sz11;p[8]=x1;p[9]=y1;
+            p[10]=sx01;p[11]=sy01;p[12]=sz01;p[13]=x0;p[14]=y1;
+            p[15]=sx00;p[16]=sy00;p[17]=sz00;p[18]=x0;p[19]=y0;
+            p[20]=sx10;p[21]=sy10;p[22]=sz10;p[23]=x1;p[24]=y0;
+            p[25]=sx11;p[26]=sy11;p[27]=sz11;p[28]=x1;p[29]=y1;
+            wn++;
+        }
+        if(wn>0) {
+            g_gl_mesh.DepthMask(GL_FALSE);
+            g_bloom.DisableVertexAttribArray(2);
+            g_bloom.UseProgram(g_t3.prog_water);
+            g_bloom.ActiveTexture(GL_TEXTURE0); g_bloom.BindTexture(GL_TEXTURE_2D,g_gl_mesh.tiles); g_bloom.Uniform1i(g_t3.w_tiles,0);
+            g_bloom.ActiveTexture(GL_TEXTURE1); g_bloom.BindTexture(GL_TEXTURE_2D,g_bloom.lut_tex); g_bloom.Uniform1i(g_t3.w_lut,1);
+            g_bloom.ActiveTexture(GL_TEXTURE2); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.nrm_tex); g_bloom.Uniform1i(g_t3.w_nrm,2);
+            g_bloom.ActiveTexture(GL_TEXTURE3); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.sh_tex); g_bloom.Uniform1i(g_t3.w_sh,3);
+            g_bloom.ActiveTexture(GL_TEXTURE4); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.hmap_tex); g_bloom.Uniform1i(g_t3.w_hmap,4);
+            g_bloom.ActiveTexture(GL_TEXTURE5); g_bloom.BindTexture(GL_TEXTURE_2D,g_t3.explore_tex); g_bloom.Uniform1i(g_t3.w_explore,5);
+            g_bloom.ActiveTexture(GL_TEXTURE0);
+            g_bloom.Uniform2f(g_t3.w_view,(float)vc,(float)vr);
+            {   int dx_s=(vc-g_t3.sh_vc)&127; if(dx_s>=64) dx_s-=128;
+                int dy_s=(vr-g_t3.sh_vr)&127; if(dy_s>=64) dy_s-=128;
+                g_bloom.Uniform2f(g_t3.w_shoff,(float)dx_s,(float)dy_s); }
+            g_t3.Uniform4f(g_t3.w_lx,g_t3.lx[0],g_t3.lx[1],g_t3.lx[2],g_t3.lx[3]);
+            g_t3.Uniform4f(g_t3.w_ly,g_t3.ly[0],g_t3.ly[1],g_t3.ly[2],g_t3.ly[3]);
+            g_t3.Uniform4f(g_t3.w_lz,g_t3.lz[0],g_t3.lz[1],g_t3.lz[2],g_t3.lz[3]);
+            g_bloom.Uniform1f(g_t3.w_zs,TL_ZS);
+            g_bloom.Uniform1f(g_t3.w_sea_px,sea_px);
+            g_bloom.Uniform1f(g_t3.w_wtile,(float)d->water_tile_slot);
+            g_bloom.Uniform1f(g_t3.w_shon,shadows?1.0f:0.0f);
+            g_t3.Uniform3f(g_t3.w_sun,g_t3.sun[0],g_t3.sun[1],g_t3.sun[2]);
+            g_t3.Uniform3f(g_t3.w_sunc,g_t3.sunc[0],g_t3.sunc[1],g_t3.sunc[2]);
+            g_t3.Uniform3f(g_t3.w_sky,g_t3.sky[0],g_t3.sky[1],g_t3.sky[2]);
+            g_t3.Uniform3f(g_t3.w_gnd,g_t3.gnd[0],g_t3.gnd[1],g_t3.gnd[2]);
+            g_t3.Uniform3f(g_t3.w_wtint,g_t3.wtint[0],g_t3.wtint[1],g_t3.wtint[2]);
+            const int n=(g_pl_on && g_ini_terrain_3d_lights)?g_t3.pl_n:0;
+            if(n) { g_t3.Uniform4fv(g_t3.w_plp,n,&g_t3.pl_pos[0][0]); g_t3.Uniform4fv(g_t3.w_plc,n,&g_t3.pl_col[0][0]); }
+            g_bloom.Uniform1i(g_t3.w_pln,n);
+            g_bloom.BindBuffer(GL_ARRAY_BUFFER,g_t3.water_vbo);
+            g_bloom.BufferData(GL_ARRAY_BUFFER,(GLsizeiptr)((size_t)wn*30u*sizeof(float)),wv,GL_STREAM_DRAW);
+            g_bloom.VertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,5*(GLsizei)sizeof(float),(const void *)0);
+            g_bloom.VertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,5*(GLsizei)sizeof(float),(const void *)(3*sizeof(float)));
+            g_bloom.DrawArrays(GL_TRIANGLES,0,(GLsizei)(wn*6));
+            g_bloom.EnableVertexAttribArray(2);
+            g_gl_mesh.DepthMask(GL_TRUE);
+        }
+    }
     g_gl_mesh.PopAttrib();
     g_bloom.BindBuffer(GL_ARRAY_BUFFER,g_bloom.vbo);
     g_bloom.VertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,6*sizeof(float),(const void *)0);

@@ -1080,7 +1080,7 @@ static int freecam_render(const gw_interactive_visual_snapshot *v,const gw_prese
                 int bx0=sx1,bx1=sx0,by0=sy1,by1=sy0,cnt=0;
                 for(int py=sy0;py<=sy1;py++) for(int px=sx0;px<=sx1;px++) {
                     const size_t idx_c=(size_t)py*GW_CANVAS_W+(size_t)px;
-                    if(v->spr_mask[idx_c]==1u && !v->entity_coverage[idx_c]) {
+                    if((v->spr_mask[idx_c]&0x0Fu)==1u && !v->entity_coverage[idx_c]) {
                         if(px<bx0) bx0=px; if(px>bx1) bx1=px;
                         if(py<by0) by0=py; if(py>by1) by1=py;
                         cnt++;
