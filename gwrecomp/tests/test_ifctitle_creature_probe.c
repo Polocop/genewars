@@ -7921,6 +7921,7 @@ typedef struct gw_native_draw {
     unsigned slot;
     int x,y;
     uint8_t extra;
+    uint16_t draw_w,draw_h;
     gw_entity_3d_t entity;
 } gw_native_draw;
 static struct {
@@ -7931,7 +7932,7 @@ static struct {
     int valid;
 } g_fc_bank;
 static volatile LONG g_fc_want_expanded;
-static uint32_t g_fc_owner_remap[8][8];
+static uint32_t g_fc_owner_remap[10][8];
 static int g_qa_fc_stage;
 static char g_qa_fc_base[768];
 typedef struct gw_atlas_probe_frame {
@@ -10584,6 +10585,16 @@ static void atlas_probe_present(int active) {
         gw_flag_trace("TRACE native sprite atlas turn=%u mission=%u accepted=%u/%u uploaded_bytes=%u%c",
                       frame->turn,frame->mission,accepted,frame->count,
                       (unsigned)(GW_ATLAS_PROBE_BYTES-g_atlas_probe_gl.upload_remaining),10);
+}
+static int g_entity_audit_init,g_entity_audit_on;
+static uint32_t g_audit_shadow_2d_leaks,g_audit_shadow_2d_suppressed;
+static int gw_entity_audit_enabled(void) {
+    if(!g_entity_audit_init) {
+        g_entity_audit_init=1;
+        const char *e=getenv("GW_ENTITY_AUDIT_LOG");
+        g_entity_audit_on=e && e[0]=='1';
+    }
+    return g_entity_audit_on;
 }
 #include "gw_native_entities_gl.h"
 #define GM_GLSL_COMMON \
@@ -20778,13 +20789,13 @@ static unsigned poll_sdl_into_lbdisplay(uint8_t *memory) {
                 q_init=1;
                 const char *ex=getenv("GW_QA_CURSOR_X"),*ey=getenv("GW_QA_CURSOR_Y");
                 if(ex && ey && ex[0] && ey[0]) { qcx=atoi(ex); qcy=atoi(ey); }
-                const char *ew=getenv("GW_QA_PAN_WEST"); q_west=ew && ew[0]=='1';
+                const char *ew=getenv("GW_QA_PAN_WEST"); q_west=(ew && ew[0]>='1' && ew[0]<='9')?atoi(ew):0;
                 const char *ed=getenv("GW_QA_DRAG_BOX");
                 if(ed && ed[0] && sscanf(ed,"%d:%d:%d:%d:%d:%d",&qd_x0,&qd_y0,&qd_x1,&qd_y1,&qd_f0,&qd_f1)==6) qd_on=1;
                 q_keys=getenv("GW_QA_KEYS");
             }
             const int fr=(int)g_interactive_frame_count;
-            if(q_west && !memory && fr>=4 && fr!=q_last_f) {
+            if(q_west==1 && !memory && fr>=4 && fr!=q_last_f) {
                 interactive_mailbox_key(0x4Bu,1,0xCBu);
             }
             if(qcx>=0 && qcy>=0 && !memory) {
@@ -20841,6 +20852,8 @@ static unsigned poll_sdl_into_lbdisplay(uint8_t *memory) {
                             int gx=ax,gy=ay;
                             if(g_canvas_live && ax>=128) { gx=(int)(GW_CANVAS_VX0+g_zoom_x+((double)ax-128.0)/g_zoom); gy=(int)(GW_CANVAS_VY0+g_zoom_y+(double)ay/g_zoom); }
                             interactive_mailbox_mouse(gx,gy,SDL_MOUSEBUTTONUP,SDL_BUTTON_RIGHT);
+                        } else if(sscanf(act,"move_%d_%d",&ax,&ay)==2 && !memory) {
+                            qcx=ax; qcy=ay;
                         }
                     }
                     const char *c=strchr(p,','); p=c?c+1:"";
@@ -21499,29 +21512,84 @@ static gw_entity_coverage g_entity_coverage_state;
 static unsigned g_entity_atlas_slot,g_entity_coverage_attempts,g_entity_coverage_decodes;
 static int g_entity_coverage_suspend;
 
-static unsigned atlas_probe_capture(unsigned blit,unsigned ds,const uint8_t *sp,unsigned selector,
-                                unsigned extra,unsigned flags) {
+static unsigned atlas_probe_capture_ex(unsigned blit,unsigned ds,const uint8_t *sp,unsigned selector,
+                                       unsigned extra,unsigned flags,unsigned *out_scale) {
     const unsigned w=sp[4],h=sp[5];
     const size_t bytes=(size_t)w*h*4u;
     const uint64_t data=(uint64_t)ds+gw_entity_read_u32(sp);
-    const uint64_t remap=(uint64_t)ds+extra;
     gw_atlas_probe_frame *frame=&g_atlas_probe_producer;
+    if(out_scale) *out_scale=0x100u;
     if(data<=ds || data>=GUEST_LIMIT ||
-       (blit==0x90F90u && !extra) ||
-       (blit!=0x904E0u && remap>GUEST_LIMIT-256u) ||
        frame->count>=GW_ATLAS_PROBE_ITEMS || bytes>GW_ATLAS_PROBE_BYTES-frame->bytes) return 0;
     uint8_t palette[768];
     for(size_t i=0;i<sizeof palette;i++) palette[i]=(uint8_t)(vga_dac[i]*255u/63u);
     uint8_t *pixels=frame->pixels+frame->bytes;
-    int decoded;
-    if(blit==0x90F90u)
+    int decoded=0;
+    uint32_t remap_key=0u;
+    if(blit==0x90F90u) {
+        const uint64_t remap=(uint64_t)ds+extra;
+        if(!extra || remap>GUEST_LIMIT-256u) return 0;
+        remap_key=(uint32_t)remap;
         decoded=gw_decode_sprite_90f90(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
                                       guest_memory+remap,flags,selector,pixels,bytes);
-    else
-        decoded=gw_decode_indexed_sprite(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
-            blit==0x99A20u?guest_memory+remap:NULL,flags&1u,flags&2u,pixels,bytes);
+    } else if(blit==0x904E0u) {
+        decoded=gw_decode_sprite_90f90(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
+                                      NULL,flags,selector,pixels,bytes);
+    } else if(blit==0x99A20u) {
+        const uint64_t remap=(uint64_t)ds+selector;
+        if(!selector || remap>GUEST_LIMIT-256u) return 0;
+        remap_key=(uint32_t)remap;
+        decoded=gw_decode_sprite_indexed_flags(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
+                                               guest_memory+remap,flags,pixels,bytes);
+    } else if(blit==0x98FB0u) {
+        decoded=gw_decode_sprite_indexed_flags(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
+                                               NULL,flags,pixels,bytes);
+    } else if(blit==0x9A590u) {
+        const unsigned sc=(selector && selector<0x100u)?selector:0x100u;
+        if(out_scale) *out_scale=sc;
+        decoded=gw_decode_sprite_indexed_flags(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
+                                               NULL,flags,pixels,bytes);
+    } else if(blit==0x9ADD0u) {
+        const unsigned sc=(selector && selector<0x100u)?selector:0x100u;
+        if(out_scale) *out_scale=sc;
+        uint32_t remap_off=0u;
+        if(extra && (uint64_t)extra+4u<=GUEST_LIMIT) remap_off=gw_entity_read_u32(guest_memory+extra);
+        const uint64_t remap=(uint64_t)ds+remap_off;
+        if(remap_off && remap<=GUEST_LIMIT-256u) remap_key=(uint32_t)remap;
+        decoded=gw_decode_sprite_indexed_flags(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
+                                               remap_key?guest_memory+remap_key:NULL,flags,pixels,bytes);
+    } else if(blit==0x8B5B0u || blit==0x8CDE0u || blit==0x8F550u || blit==0x8F0D0u) {
+        const int hybrid=(blit==0x8CDE0u || blit==0x8F0D0u);
+        const int scaled=(blit==0x8F550u || blit==0x8F0D0u);
+        /* For 8B5B0/8CDE0, extra points at the pushed args on guest stack (before call pushes ret):
+           0x8B5B0: [0]=base2, [4]=thresh, [8]=remap
+           0x8CDE0: [0]=base1b, [4]=base2, [8]=thresh, [12]=remap
+           0x8F550: [0]=scale_q8, [4]=base2, [8]=thresh, [12]=remap
+           0x8F0D0: [0]=scale_q8, [4]=base1b, [8]=base2, [12]=thresh, [16]=remap */
+        const size_t need_bytes=(size_t)(hybrid?4:3)*4u+(scaled?4u:0u);
+        if(!extra || (uint64_t)extra+need_bytes>GUEST_LIMIT) return 0;
+        const uint8_t *args=guest_memory+extra;
+        unsigned argi=0;
+        unsigned scale_q8=0x100u;
+        if(scaled) {
+            scale_q8=gw_entity_read_u32(args+4u*argi++);
+            if(!scale_q8 || scale_q8>=0x100u) scale_q8=0x100u;
+            if(out_scale) *out_scale=scale_q8;
+        }
+        const unsigned base1a=selector&0xFFu;
+        const unsigned base1b=hybrid?(gw_entity_read_u32(args+4u*argi++)&0xFFu):base1a;
+        const unsigned base2=gw_entity_read_u32(args+4u*argi++)&0xFFu;
+        const unsigned thresh=gw_entity_read_u32(args+4u*argi++)&0xFFu;
+        const uint32_t remap_off=gw_entity_read_u32(args+4u*argi++);
+        const uint64_t remap=(uint64_t)ds+remap_off;
+        const uint8_t *remap_ptr=(remap_off && remap<=GUEST_LIMIT-256u)?(guest_memory+remap):NULL;
+        remap_key=((uint32_t)(remap_ptr?remap:0u))^(base1a<<24)^(base1b<<16)^(base2<<8)^thresh;
+        decoded=gw_decode_creature_4bpp(guest_memory+data,GUEST_LIMIT-(size_t)data,w,h,palette,
+                                        remap_ptr,flags,hybrid,base1a,base1b,base2,thresh,
+                                        pixels,bytes);
+    }
     if(!decoded) return 0;
-    gw_sprite_atlas_key key={.sprite=(uint32_t)(sp-guest_memory),.remap=(uint32_t)remap,
+    gw_sprite_atlas_key key={.sprite=(uint32_t)(sp-guest_memory),.remap=remap_key,
         .width=(uint16_t)w,.height=(uint16_t)h,.flip=(uint8_t)(flags&3u),
         .blend=(uint8_t)gw_sprite_90f90_kind(flags),
         .image=gw_sprite_atlas_image(frame->pixels+frame->bytes,bytes)};
@@ -21531,6 +21599,10 @@ static unsigned atlas_probe_capture(unsigned blit,unsigned ds,const uint8_t *sp,
     frame->items[frame->count++].offset=frame->bytes;
     frame->bytes+=(uint32_t)bytes;
     return frame->count;
+}
+static unsigned atlas_probe_capture(unsigned blit,unsigned ds,const uint8_t *sp,unsigned selector,
+                                unsigned extra,unsigned flags) {
+    return atlas_probe_capture_ex(blit,ds,sp,selector,extra,flags,NULL);
 }
 
 unsigned int gw_entity_draw_enter(unsigned int object) {
@@ -21563,20 +21635,23 @@ unsigned int gw_entity_draw_sprite(unsigned int site,unsigned int blit,unsigned 
                            unsigned int sprite,unsigned int selector,unsigned int extra) {
     const unsigned previous=g_entity_atlas_slot;
     g_entity_atlas_slot=0;
-    if((!g_entity_draw_log && !g_atlas_probe_enabled) ||
+    const int audit=gw_entity_audit_enabled();
+    if((!g_entity_draw_log && !g_atlas_probe_enabled && !audit) ||
        !g_entity_draw_owner || !guest_memory) return previous;
     if(gw_entity_read_u32(guest_memory+0x002EF7E8u)!=0x0035FE9Au ||
        gw_entity_read_u32(guest_memory+0x002EF7ECu)) return previous;
     const uint64_t fa=(uint64_t)ds+frame,sa=(uint64_t)ds+sprite;
-    if(!sprite || !frame || fa>GUEST_LIMIT-12u || sa>GUEST_LIMIT-6u) return previous;
+    if(!sprite || sa>GUEST_LIMIT-6u || (frame && fa>GUEST_LIMIT-12u)) return previous;
     const uint8_t *sp=guest_memory+sa;
     if(!sp[4] || !sp[5]) return previous;
     const uint8_t *flags_address=guest_memory+0x00376AB8u;
     const unsigned flags=(unsigned)flags_address[0]+((unsigned)flags_address[1]<<8);
-    const int supported=blit==0x90F90u?gw_sprite_90f90_kind(flags)!=GW_SPRITE_BLIT_UNSUPPORTED:
-        !(flags&~3u) && (blit==0x99A20u || (blit==0x904E0u && (selector&255u)==0xc0u));
+    const int supported=gw_sprite_90f90_kind(flags)!=GW_SPRITE_BLIT_UNSUPPORTED &&
+        (blit==0x90F90u || blit==0x904E0u || blit==0x99A20u || blit==0x98FB0u ||
+         blit==0x8B5B0u || blit==0x8CDE0u || blit==0x8F550u || blit==0x8F0D0u ||
+         blit==0x9A590u || blit==0x9ADD0u);
     gw_atlas_probe_frame *capture=&g_atlas_probe_producer;
-    if(g_atlas_probe_enabled && supported && capture->draw_count<GW_NATIVE_DRAWS) {
+    if((g_atlas_probe_enabled || audit) && (supported || audit)) {
         const uint32_t turn=gw_entity_read_u32(guest_memory+0x002F1472u);
         if(g_native_census_turn!=turn) {
             gw_entity_3d_read(guest_memory,GUEST_LIMIT,&g_entity_draw_snapshot);
@@ -21592,16 +21667,42 @@ unsigned int gw_entity_draw_sprite(unsigned int site,unsigned int blit,unsigned 
         }
         const int64_t sx=(int64_t)(int32_t)x+gw_entity_read_s32(guest_memory+0x00376A80u);
         const int64_t sy=(int64_t)(int32_t)y+gw_entity_read_s32(guest_memory+0x00376A84u);
-        if(owner && sx>=-255 && sx<GW_CANVAS_W && sy>=-255 && sy<GW_CANVAS_H) {
+        int queued=0;
+        const char *reason="ok";
+        unsigned scale_q8=0x100u,dw=(unsigned)sp[4],dh=(unsigned)sp[5];
+        if(!supported) reason="unsupported_blit_or_flags";
+        else if(!owner) reason="owner_missing_or_z_invalid";
+        else if(capture->draw_count>=GW_NATIVE_DRAWS) reason="draw_queue_full";
+        else if(sx<-255 || sx>=GW_CANVAS_W ||
+                (sy<((owner->type==GW_ENTITY_EFFECT || owner->type==GW_ENTITY_SHIP)?-1024:-255)) ||
+                sy>=GW_CANVAS_H) reason="offscreen";
+        else if(g_atlas_probe_enabled) {
             g_entity_coverage_attempts++;
-            const unsigned slot=atlas_probe_capture(blit,ds,sp,selector,
-                                                    blit==0x99A20u?selector:extra,flags);
+            const unsigned slot=atlas_probe_capture_ex(blit,ds,sp,selector,extra,flags,&scale_q8);
             if(slot) {
                 g_entity_coverage_decodes++;
-                if(blit==0x90F90u && extra && owner->type<8u && owner->owner<8u)
+                if(blit==0x90F90u && extra && owner->type<10u && owner->owner<8u)
                     g_fc_owner_remap[owner->type][owner->owner]=extra;
-                capture->draws[capture->draw_count++]=(gw_native_draw){.slot=slot,.x=(int)sx,.y=(int)sy,.extra=0,.entity=*owner};
+                dw=(scale_q8!=0x100u)?((unsigned)sp[4]*scale_q8)>>8:0u;
+                dh=(scale_q8!=0x100u)?((unsigned)sp[5]*scale_q8)>>8:0u;
+                if(scale_q8!=0x100u && (!dw || !dh)) { dw=1u; dh=1u; }
+                capture->draws[capture->draw_count++]=(gw_native_draw){
+                    .slot=slot,.x=(int)sx,.y=(int)sy,.extra=0,
+                    .draw_w=(uint16_t)dw,.draw_h=(uint16_t)dh,.entity=*owner};
                 g_entity_atlas_slot=capture->draw_count;
+                queued=1;
+            } else {
+                reason="decode_or_atlas_full";
+            }
+        }
+        if(audit) {
+            static unsigned audit_lines;
+            if(audit_lines<4000u) {
+                audit_lines++;
+                gw_flag_trace("TRACE entity_audit turn=%u site=%05x blit=%05x owner=%08x type=%u sprite=%08x flags=%04x size=%ux%u draw=%ux%u scale=%u xy=%lld,%lld queued=%d reason=%s%c",
+                    turn,site,blit,g_entity_draw_owner,owner?(unsigned)owner->type:0u,(unsigned)sa,flags,
+                    (unsigned)sp[4],(unsigned)sp[5],dw?(unsigned)dw:(unsigned)sp[4],dh?(unsigned)dh:(unsigned)sp[5],
+                    scale_q8,(long long)sx,(long long)sy,queued,reason,10);
             }
         }
     }
@@ -21677,16 +21778,18 @@ static uint32_t g_shade_caller_n[10];
 void gw_shade_caller(int k) { g_shade_caller=k; }
 static void write_probe_observer(uint32_t va,recomp_segment_id seg,uint16_t sel,uint32_t base,uint32_t lin,uint32_t width,void *user) {
     (void)seg; (void)sel; (void)base; (void)user;
+    const int is_91c10_shadow=(va>=0x0008E0D0u && va<0x0008E550u);
+    const int is_crea_shadow=(va>=0x0008DA50u && va<0x0008E0D0u) || (va>=0x0008E8F0u && va<0x0008F0D0u);
     if(g_entity_coverage_state.bytes && !g_entity_coverage_suspend) {
-        if(va==0x0008E4A1u) {
-            const int k=g_shade_caller>=0 && g_shade_caller<=9?g_shade_caller:0;
-            if((g_shadow_callers>>k)&1u) {
+        if(is_91c10_shadow || is_crea_shadow) {
+            const int k=is_91c10_shadow?(g_shade_caller>=0 && g_shade_caller<=9?g_shade_caller:0):2;
+            if(!is_91c10_shadow || ((g_shadow_callers>>k)&1u)) {
                 const uint32_t off=lin-g_entity_coverage_state.base;
                 if(lin>=g_entity_coverage_state.base && off<g_entity_coverage_state.bytes) {
                     uint32_t cnt=width?width:1u;
                     if(cnt>g_entity_coverage_state.bytes-off) cnt=g_entity_coverage_state.bytes-off;
                     for(uint32_t i=0;i<cnt;i++)
-                        if(k==4 || !g_entity_coverage_state.pixels[off+i])
+                        if((is_91c10_shadow && k==4) || !g_entity_coverage_state.pixels[off+i])
                             g_entity_coverage_state.pixels[off+i]=(uint8_t)(240u+(unsigned)k);
                 }
             }
@@ -21697,15 +21800,19 @@ static void write_probe_observer(uint32_t va,recomp_segment_id seg,uint16_t sel,
     if(g_spr_on && lin>=g_spr_lo && lin<g_spr_hi) {
         uint32_t n=width?width:1u; if(lin+n>g_spr_hi) n=g_spr_hi-lin;
         uint8_t *m=g_spr_mask+(lin-g_spr_lo);
-        if(va==0x0008E4A1u) {                                                     /* shade remap of the pixel below */
-            const int k=g_shade_caller>=0 && g_shade_caller<=9?g_shade_caller:0; g_shade_caller_n[k]+=n;
-            if(k==1) ev_add(0,lin-g_spr_lo);
+        if(is_91c10_shadow || is_crea_shadow) {                                  /* shade remap of the pixel below (all 4 0x8E0D0 stores + creature shadow blitters) */
+            const int k=is_91c10_shadow?(g_shade_caller>=0 && g_shade_caller<=9?g_shade_caller:0):2;
+            if(is_91c10_shadow) { g_shade_caller_n[k]+=n; if(k==1) ev_add(0,lin-g_spr_lo); }
             const uint8_t hi=g_ws_in_post_map?0x30u:0x00u;
             const uint8_t mv=(uint8_t)(2+k);                                      /* 2 + caller: QA can tell them apart */
-            if((g_shadow_callers>>k)&1u) {
+            if(!is_91c10_shadow || ((g_shadow_callers>>k)&1u)) {
                 for(uint32_t i=0;i<n;i++) {
                     const uint8_t lo=m[i]&0x0Fu;
                     m[i]=(uint8_t)((lo==1u?1u:mv)|hi);
+                }
+                if(g_entity_audit_on) {
+                    if(hi) g_audit_shadow_2d_leaks+=n;
+                    else g_audit_shadow_2d_suppressed+=n;
                 }
             } else {
                 for(uint32_t i=0;i<n;i++) m[i]=(uint8_t)(1u|hi);                  /* translucent sprite: a sprite pixel */
@@ -21713,9 +21820,10 @@ static void write_probe_observer(uint32_t va,recomp_segment_id seg,uint16_t sel,
         } else {
             /* Pass 4 whitelist high nibble: 0x00=discard (3D entity, LbMouse restore, ring copy, 2D terrain),
                0x10=post-map UI/HUD/dialogs, 0x20=in-map non-3D indicators/effects/drag-box. */
+            const int is_terrain_poly=(va>=0x000E1900u && va<0x000E9000u) && (g_entity_draw_owner==0u);
             const int excl=(va>=0x000A1000u && va<0x000A2000u) ||
                            (va>=0x0001C600u && va<0x0001D000u) ||
-                           (va>=0x000E1900u && va<0x000E9000u);
+                           is_terrain_poly;
             const uint8_t hi=(excl || g_entity_atlas_slot>0u)?0x00u:(g_ws_in_post_map?0x10u:0x20u);
             memset(m,(uint8_t)(1u|hi),n);
             if(va==0x0009941Eu || va==0x0009946Eu) ev_add(1,lin-g_spr_lo);
@@ -21731,6 +21839,15 @@ static void write_probe_observer(uint32_t va,recomp_segment_id seg,uint16_t sel,
    the initial mission sequence before the full canvas is installed. */
 void gw_entity_coverage_begin_frame(void) {
     g_ws_in_post_map=0;
+    if(gw_entity_audit_enabled() && guest_memory && (g_audit_shadow_2d_suppressed || g_audit_shadow_2d_leaks)) {
+        static unsigned shad_reports;
+        if(shad_reports<120u) {
+            shad_reports++;
+            gw_flag_trace("TRACE shadow_2d_audit turn=%u suppressed=%u pass4_leaks=%u%c",
+                gw_entity_read_u32(guest_memory+0x002F1472u),g_audit_shadow_2d_suppressed,g_audit_shadow_2d_leaks,10);
+        }
+        g_audit_shadow_2d_suppressed=g_audit_shadow_2d_leaks=0;
+    }
     if(!g_cli_play_mode || !guest_memory || (!g_ws_canvas && !g_atlas_log_enabled)) return;
     static unsigned reports;
     if(g_atlas_log_enabled && g_entity_coverage_state.bytes && g_entity_coverage_attempts && reports<12u) {
@@ -21894,7 +22011,7 @@ static void publish_interactive_visual_snapshot(uint8_t *memory,uint32_t wscreen
                     const int16_t xo=(int16_t)gw_entity_read_s16(memory+elems+4u);
                     const int16_t yo=(int16_t)gw_entity_read_s16(memory+elems+6u);
                     const unsigned ef=memory[elems+8u];
-                    uint32_t remap=(e->type<8u && e->owner<8u)?g_fc_owner_remap[e->type][e->owner]:0u;
+                    uint32_t remap=(e->type<10u && e->owner<8u)?g_fc_owner_remap[e->type][e->owner]:0u;
                     if(!remap) remap=0x00364554u;
                     const unsigned slot=atlas_probe_capture(0x90F90u,0u,memory+sp,0xC0u,remap,ef&(scale?3u:3u));
                     if(slot) {
@@ -22607,6 +22724,7 @@ static int SDLCALL interactive_simulation_worker(void *opaque) {
             InterlockedExchange(&g_live_ifc_game,g_cli_play_mode && ifc==0x0035FE9Au && !pend);
             if(map) {
                 LONG dirs=InterlockedCompareExchange(&g_pan_hold,0,0);
+                { static int qw_i, qw_n; if(!qw_i){ qw_i=1; const char *e=getenv("GW_QA_PAN_WEST"); qw_n=(e && e[0]>='1' && e[0]<='9')?atoi(e):0; } if(qw_n==1 || (qw_n>1 && (int)g_interactive_frame_count<qw_n)) dirs|=4; }
                 if(dirs && freecam_active_angle()) {
                     double vx=(double)((dirs&8)!=0)-(double)((dirs&4)!=0);
                     double vy=(double)((dirs&2)!=0)-(double)((dirs&1)!=0);
@@ -28624,12 +28742,13 @@ int main(int argc,char **argv) {
                         spec0->projected_count && spec1->projected_count &&
                         spec0->screen_x>=0 && spec0->screen_x<640 && spec0->screen_y>=0 && spec0->screen_y<480 &&
                         spec1->screen_x>=0 && spec1->screen_x<640 && spec1->screen_y>=0 && spec1->screen_y<480;
+                    const int explicit_host_turn=host_bound_env && host_bound_env[0];
                     const uint32_t expected_ready_turn=snapshot_loaded?turn_before+1u:
-                        (manual_title_selection?g_native_game_loop_expected_turn:420u);
+                        ((manual_title_selection || explicit_host_turn)?g_native_game_loop_expected_turn:420u);
                     /* A player-selected New Game has no probe-specific expectations (Exceland creature
                        visibility, an exact bootstrap turn): the handoff only needs a live game()
                        interface with nothing pending. */
-                    const int fresh_manual_start=manual_title_selection && !snapshot_loaded;
+                    const int fresh_manual_start=(manual_title_selection || (explicit_host_turn && expected_ready_turn<420u)) && !snapshot_loaded;
                     const int state_ready=(fresh_manual_start || ready_turn==expected_ready_turn) &&
                         ready_current==0x0035FE9Au &&
                         ready_pending==0u && (snapshot_loaded || fresh_manual_start || both_specialists_visible) &&

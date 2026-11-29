@@ -586,9 +586,11 @@ uintptr_t recomp_checked_mem_addr(uint32_t segmented_linear, uint32_t width) {
         return (uintptr_t)fault_sink.bytes;
     }
     int outcome=CENSUS_CHECKED_NO_OBSERVER;
-    if (access_active &&
-        (access_kind==RECOMP_MEM_ACCESS_WRITE || access_kind==RECOMP_MEM_ACCESS_READWRITE) &&
-        guest_write_observer) {
+    if (guest_write_observer && access_active &&
+        (access_kind==RECOMP_MEM_ACCESS_WRITE ||
+         access_kind==RECOMP_MEM_ACCESS_READWRITE ||
+         (access_kind==RECOMP_MEM_ACCESS_UNKNOWN && segment==RECOMP_SEG_ES &&
+          !(instruction_va>=0x0001C600u && instruction_va<0x0001D000u)))) {
         guest_write_observer(instruction_va,segment,selector,base,
                              segmented_linear,width,guest_write_observer_user);
         outcome=CENSUS_OBSERVED;

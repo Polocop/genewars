@@ -5,12 +5,26 @@ import re
 def instrument_entity_draws(source: str) -> str:
     owners = (0x79178, 0x7925B, 0x793BD, 0x793EC)
     blits = (
-        (0x91A39, 0x904E0, "ebp", "0u"),
-        (0x91AB7, 0x904E0, "ebp", "0u"),
-        (0x91B60, 0x90F90, "ebp", "MEM32(SS_BASE + esp)"),
-        (0x91BE4, 0x90F90, "ebp", "MEM32(SS_BASE + esp)"),
-        (0x96670, 0x99A20, "MEM32(SS_BASE + esp)", "0u"),
-        (0x966F2, 0x99A20, "MEM32(SS_BASE + esp)", "0u"),
+        (0x91A39, 0x904E0, "ebp", "ecx", "0u"),
+        (0x91AB7, 0x904E0, "ebp", "ecx", "0u"),
+        (0x91B60, 0x90F90, "ebp", "ecx", "MEM32(SS_BASE + esp)"),
+        (0x91BE4, 0x90F90, "ebp", "ecx", "MEM32(SS_BASE + esp)"),
+        (0x96670, 0x99A20, "MEM32(SS_BASE + esp)", "ecx", "0u"),
+        (0x966F2, 0x99A20, "MEM32(SS_BASE + esp)", "ecx", "0u"),
+        (0x96459, 0x98FB0, "ebp", "0u", "0u"),
+        (0x964D5, 0x98FB0, "ebp", "0u", "0u"),
+        (0x8FAEF, 0x8B5B0, "0u", "ecx", "SS_BASE + esp"),
+        (0x8FB81, 0x8B5B0, "0u", "ecx", "SS_BASE + esp"),
+        (0x8FC46, 0x8CDE0, "0u", "ecx", "SS_BASE + esp"),
+        (0x8FCE3, 0x8CDE0, "0u", "ecx", "SS_BASE + esp"),
+        (0x8FF36, 0x8F550, "0u", "ecx", "SS_BASE + esp"),
+        (0x90053, 0x8F550, "0u", "ecx", "SS_BASE + esp"),
+        (0x900FC, 0x8F0D0, "0u", "ecx", "SS_BASE + esp"),
+        (0x90220, 0x8F0D0, "0u", "ecx", "SS_BASE + esp"),
+        (0x967C2, 0x9A590, "0u", "ecx", "0u"),
+        (0x9687B, 0x9A590, "0u", "ecx", "0u"),
+        (0x96903, 0x9ADD0, "0u", "ecx", "SS_BASE + esp"),
+        (0x969DE, 0x9ADD0, "0u", "ecx", "SS_BASE + esp"),
     )
     hooks = {}
     for site in owners:
@@ -18,10 +32,10 @@ def instrument_entity_draws(source: str) -> str:
             "{ unsigned int gw_previous_owner=gw_entity_draw_enter(DS_BASE+eax);",
             "gw_entity_draw_leave(gw_previous_owner); }",
         )
-    for site, target, frame, extra in blits:
+    for site, target, frame, sel, extra in blits:
         hooks[site] = (
             f"{{ unsigned int gw_previous_sprite=gw_entity_draw_sprite(0x{site:08X}u,0x{target:08X}u,DS_BASE,{frame},"
-            f"eax,edx,ebx,ecx,{extra});",
+            f"eax,edx,ebx,{sel},{extra});",
             "gw_entity_draw_sprite_end(gw_previous_sprite); }",
         )
 
